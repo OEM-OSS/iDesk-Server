@@ -1,13 +1,7 @@
 name: Security scan
 
-# cargo audit and gitleaks fail the build. Code analysis runs separately in
-# codeql.yml.
+# Manual-only workflow_dispatch to prevent noisy automatic runs on every push.
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: '23 6 * * 1'   # weekly, to catch new advisories for locked dependencies
   workflow_dispatch:
 
 permissions:

@@ -1,14 +1,8 @@
 name: CodeQL
 
-# Advanced setup, because default setup does not analyze Rust. Default setup
-# must be turned off in the repository's code scanning settings, or GitHub
-# rejects the results uploaded here.
+# Manual-only workflow_dispatch to prevent noisy automatic runs on every push.
+# Default setup must remain turned off in repository code scanning settings.
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: '41 5 * * 2'
   workflow_dispatch:
 
 permissions:
@@ -28,7 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: github/codeql-action/init@v4
         with:

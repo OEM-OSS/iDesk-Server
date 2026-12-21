@@ -7,17 +7,26 @@ name: release
 
 permissions:
   contents: write
-  packages: write
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Image version tag (leave empty to use Cargo.toml version, e.g. 1.5.1)"
+        required: false
+        default: ""
+        type: string
+      push_latest:
+        description: "Also push :latest, :<major>.<minor>, and :<major> tags"
+        required: false
+        default: true
+        type: boolean
   release:
     types: [published]
 
 env:
   CARGO_TERM_COLOR: always
-  GHCR_IMAGE: ghcr.io/marcpope/cortendesk-server
-  HUB_IMAGE: marcpope/cortendesk-server
+  HUB_IMAGE: oemoss/idesk-server
 
 jobs:
   test:
@@ -25,34 +34,26 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
 
-  # GitHub's own "Source code" downloads leave out the hbb_common submodule and
-  # cannot be built. This attaches one that can.
+  # Attach a clean source tarball (including vendored libs/hbb_common) on GitHub Release.
   source:
     name: Source tarball
     if: github.event_name == 'release'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Attach the source, with submodules, to the release
+      - name: Attach the source archive to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -eu
-          name="cortendesk-server-${TAG}-src"
-          export prefix="cortendesk-server-${TAG}/"
-          git archive --format=tar --prefix="$prefix" -o "$RUNNER_TEMP/src.tar" HEAD
-          git submodule foreach --recursive --quiet \
-            'git archive --format=tar --prefix="$prefix$displaypath/" -o "$RUNNER_TEMP/sub.tar" HEAD && tar --concatenate -f "$RUNNER_TEMP/src.tar" "$RUNNER_TEMP/sub.tar"'
-          gzip -9n < "$RUNNER_TEMP/src.tar" > "$name.tar.gz"
+          name="idesk-server-${TAG}-src"
+          prefix="idesk-server-${TAG}/"
+          git archive --format=tar --prefix="$prefix" HEAD | gzip -9n > "$name.tar.gz"
           tar -tzf "$name.tar.gz" | grep -qx "${prefix}libs/hbb_common/Cargo.toml"
           gh release upload "$TAG" "$name.tar.gz" --clobber
 
@@ -70,8 +71,6 @@ jobs:
             target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -98,10 +97,10 @@ jobs:
       - name: Attach binaries to the release
         if: github.event_name == 'release'
         run: |
-          tar -czf cortendesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz \
+          tar -czf idesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz \
             -C bin/${{ matrix.arch }} hbbs hbbr cortendesk-utils
           gh release upload "${{ github.event.release.tag_name }}" \
-            cortendesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz --clobber
+            idesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -126,34 +125,60 @@ jobs:
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify Docker Hub credentials
+        env:
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USER" ] || [ -z "$DOCKERHUB_PASS" ]; then
+            echo "::error::DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret is empty. Configure them in GitHub Actions Secrets."
+            exit 1
+          fi
 
       - uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # latest and the bare major tag only move for a full release; a
-      # pre-release publishes its own version tag and nothing else, so anyone
-      # tracking :1 or :latest is never moved onto a beta by surprise.
       - name: Work out the tags
         id: tags
         run: |
-          version="${{ github.event.release.tag_name }}"
-          version="${version#v}"
-          if [ -z "$version" ]; then version="dev-${GITHUB_SHA::7}"; fi
-          tags="${GHCR_IMAGE}:${version},${HUB_IMAGE}:${version}"
-          if [ "${{ github.event.release.prerelease }}" = "false" ]; then
-            major="${version%%.*}"
-            minor="${version%.*}"
-            tags="${tags},${GHCR_IMAGE}:${major},${HUB_IMAGE}:${major}"
-            tags="${tags},${GHCR_IMAGE}:${minor},${HUB_IMAGE}:${minor}"
-            tags="${tags},${GHCR_IMAGE}:latest,${HUB_IMAGE}:latest"
+          set -eu
+          if [ "${{ github.event_name }}" = "release" ]; then
+            version="${{ github.event.release.tag_name }}"
+            version="${version#v}"
+            push_rolling="false"
+            if [ "${{ github.event.release.prerelease }}" = "false" ]; then
+              push_rolling="true"
+            fi
+          else
+            input_ver="${{ inputs.version }}"
+            input_ver="${input_ver#v}"
+            if [ -n "$input_ver" ]; then
+              version="$input_ver"
+            else
+              version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            fi
+            push_rolling="${{ inputs.push_latest }}"
           fi
+
+          if [ -z "$version" ]; then
+            echo "Failed to determine image version" >&2
+            exit 1
+          fi
+
+          tags="${HUB_IMAGE}:${version},${HUB_IMAGE}:sha-${GITHUB_SHA::7}"
+          if [ "$push_rolling" = "true" ]; then
+            case "$version" in
+              *.*.*)
+                major="${version%%.*}"
+                minor="${version%.*}"
+                tags="${tags},${HUB_IMAGE}:${major},${HUB_IMAGE}:${minor}"
+                ;;
+            esac
+            tags="${tags},${HUB_IMAGE}:latest"
+          fi
+          echo "Computed tags: $tags"
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
@@ -163,7 +188,7 @@ jobs:
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
-            org.opencontainers.image.title=CortenDesk Server
-            org.opencontainers.image.description=ID/rendezvous and relay servers for RustDesk clients, with encrypted signalling. A fork of rustdesk-server.
+            org.opencontainers.image.title=iDesk Server
+            org.opencontainers.image.description=ID/rendezvous and relay servers for iDesk clients, with encrypted signalling.
             org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.source=https://github.com/marcpope/cortendesk-server
+            org.opencontainers.image.source=https://github.com/OEM-OSS/iDesk-Server
