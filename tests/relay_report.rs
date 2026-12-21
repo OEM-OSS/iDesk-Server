@@ -1,4 +1,4 @@
-//! hbbr reporting relayed sessions to a CortenDesk console (issue #130),
+//! hbbr reporting relayed sessions to an iDesk console (issue #130),
 //! against a real hbbr process and a stand-in console that records what it
 //! is sent. The controller's request names the device and the connection
 //! type; the device's does not, and either may arrive first.
@@ -36,7 +36,7 @@ impl Drop for Hbbr {
 }
 
 /// A console that answers 200 to everything and hands over each request's
-/// authorization header and body.
+/// authorization header, user agent and body.
 async fn fake_console() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -68,9 +68,15 @@ async fn fake_console() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
                         .lines()
                         .find_map(|l| l.to_ascii_lowercase().starts_with("authorization:").then(|| l[14..].trim().to_owned()))
                         .unwrap_or_default();
+                    let agent = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, v)| v.trim())
+                        .unwrap_or_default();
                     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                     let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string();
-                    tx.send((format!("{path} {auth}"), body)).ok();
+                    tx.send((format!("{path} {auth} {agent}"), body)).ok();
                     s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
                         .await
                         .ok();
@@ -83,13 +89,17 @@ async fn fake_console() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
 }
 
 async fn spawn_hbbr(dir: &std::path::Path, console: &str) -> Hbbr {
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
+    // A legacy working directory must override inherited environment values.
+    std::fs::write(dir.join(".env"), format!("CORTENDESK_SERVER_SECRET={SECRET}\n")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir)
         .args(["-p", &PORT.to_string()])
         .env_remove("KEY")
         .env_remove("PORT")
-        .env("CORTENDESK_CONSOLE_URL", console)
-        .env("CORTENDESK_SERVER_SECRET", SECRET)
+        .env_remove("CORTENDESK_CONSOLE_URL")
+        .env_remove("CORTENDESK_SERVER_SECRET")
+        .env("IDESK_CONSOLE_URL", console)
+        .env("IDESK_SERVER_SECRET", "overridden")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -149,7 +159,10 @@ async fn a_relayed_session_is_reported_when_it_opens_and_closes() {
     assert!(matches!(got, Some(Ok(Message::Binary(_)))));
 
     let (head, open) = next_report(&mut rx).await;
-    assert_eq!(head, format!("/api/server/relay-sessions Bearer {SECRET}"));
+    assert_eq!(
+        head,
+        format!("/api/server/relay-sessions Bearer {SECRET} idesk-server/{}", env!("CARGO_PKG_VERSION"))
+    );
     let s = &open["sessions"][0];
     assert_eq!(s["uuid"], "uuid-1");
     assert_eq!(s["id"], "123456789");

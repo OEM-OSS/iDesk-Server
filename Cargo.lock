@@ -1505,39 +1505,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hbbs"
-version = "1.5.1"
-dependencies = [
- "async-speed-limit",
- "async-trait",
- "axum",
- "base64 0.13.1",
- "chrono",
- "clap 2.34.0",
- "deadpool",
- "dns-lookup",
- "flexi_logger 0.22.5",
- "hbb_common",
- "ipnetwork",
- "lazy_static",
- "libc",
- "local-ip-address",
- "once_cell",
- "openssl",
- "reqwest",
- "rust-ini",
- "serde",
- "serde_derive",
- "serde_json",
- "sodiumoxide",
- "sqlx",
- "tempfile",
- "tokio-tungstenite 0.26.2",
- "tungstenite 0.26.2",
- "uuid",
-]
-
-[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1874,6 +1841,39 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
+]
+
+[[package]]
+name = "idesk-server"
+version = "1.5.1"
+dependencies = [
+ "async-speed-limit",
+ "async-trait",
+ "axum",
+ "base64 0.13.1",
+ "chrono",
+ "clap 2.34.0",
+ "deadpool",
+ "dns-lookup",
+ "flexi_logger 0.22.5",
+ "hbb_common",
+ "ipnetwork",
+ "lazy_static",
+ "libc",
+ "local-ip-address",
+ "once_cell",
+ "openssl",
+ "reqwest",
+ "rust-ini",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "sodiumoxide",
+ "sqlx",
+ "tempfile",
+ "tokio-tungstenite 0.26.2",
+ "tungstenite 0.26.2",
+ "uuid",
 ]
 
 [[package]]

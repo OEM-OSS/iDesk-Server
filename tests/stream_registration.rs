@@ -67,7 +67,7 @@ impl Server {
     async fn start_with(proxies: &str, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = free_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+        let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
             .current_dir(dir.path())
             .args([
                 "-p",
@@ -499,7 +499,7 @@ async fn persistence_failure_returns_server_error_without_claiming_identity() {
 async fn relay_preserves_messages_for_native_ws_and_mixed_pairs() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir.path())
         .args(["-p", &port.to_string(), "-k", "relay-test-key"])
         .env("RUST_LOG", "info")

@@ -1,0 +1,20 @@
+[Unit]
+Description=iDesk Relay Server
+After=idesk-hbbs.service
+
+[Service]
+Type=simple
+# Do not initialise a second identity beside an unmigrated installation.
+ExecStartPre=/usr/bin/test -s id_ed25519
+LimitNOFILE=1000000
+ExecStart=/usr/bin/idesk-hbbr -k _
+StateDirectory=idesk-server
+LogsDirectory=idesk-server
+WorkingDirectory=/var/lib/idesk-server/
+Restart=always
+StandardOutput=append:/var/log/idesk-server/hbbr.log
+StandardError=append:/var/log/idesk-server/hbbr.error
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,7 @@
 target
 id*
+!systemd/idesk-hbbs.service
+!systemd/idesk-hbbr.service
 db*
 debian-build
 debian/.debhelper

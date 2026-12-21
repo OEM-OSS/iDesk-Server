@@ -499,10 +499,10 @@ impl RendezvousServer {
                         let mut test_addr = test_addr;
                         test_addr.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                         if let Err(err) = test_hbbs(test_addr).await {
-                            log::error!("Failed to run hbbs test with {test_addr}: {err}");
+                            log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
                         }
                     } else {
-                        log::error!("Failed to run hbbs test with {test_addr}: {err}");
+                        log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
                     }
                 }
             });
@@ -2400,14 +2400,14 @@ impl SelfTest {
         match res {
             Ok(()) => {
                 if self.failing {
-                    log::info!("hbbs self-test: sending to {addr} works again");
+                    log::info!("idesk-hbbs self-test: sending to {addr} works again");
                     self.failing = false;
                 }
             }
             Err(err) if !self.answered => return Err(err),
             Err(err) => {
                 if !self.failing {
-                    log::warn!("hbbs self-test: send to {addr} failed, retrying: {err}");
+                    log::warn!("idesk-hbbs self-test: send to {addr} failed, retrying: {err}");
                     self.failing = true;
                 }
                 self.last_answer = Instant::now();
@@ -2451,7 +2451,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
                   if !state.answered {
                       bail!("Timeout of test_hbbs");
                   }
-                  log::error!("hbbs stopped answering its UDP self-test on {addr}; exiting to be restarted");
+                  log::error!("idesk-hbbs stopped answering its UDP self-test on {addr}; exiting to be restarted");
                   std::process::exit(1);
               }
               let res = udp_send(&mut socket, &msg_out, addr).await;

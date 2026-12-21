@@ -46,6 +46,7 @@ const PORT_OUTAGE: i32 = 31196;
 const PORT_LAN: i32 = 31206;
 const PORT_LAN_WS: i32 = 31216;
 const PORT_WS_PROXY: i32 = 31226;
+const PORT_CONFIG: i32 = 31336;
 
 const SECRET: &str = "test-link-secret";
 
@@ -70,6 +71,8 @@ type Shared = Arc<Mutex<Console>>;
 fn authorized(headers: &HeaderMap) -> bool {
     headers.get("authorization").and_then(|v| v.to_str().ok())
         == Some(&format!("Bearer {SECRET}"))
+        && headers.get("user-agent").and_then(|v| v.to_str().ok())
+            == Some(concat!("idesk-server/", env!("CARGO_PKG_VERSION")))
 }
 
 async fn policy(Extension(st): Extension<Shared>, headers: HeaderMap) -> (StatusCode, HeaderMap, String) {
@@ -142,26 +145,38 @@ fn spawn_hbbs(dir: &std::path::Path, port: i32, console: Option<&str>) -> (Hbbs,
     spawn_hbbs_env(dir, port, console, &[])
 }
 
+fn hbbs_command(dir: &std::path::Path, port: i32) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"));
+    cmd.current_dir(dir)
+        .args(["-p", &port.to_string(), "-k", "_"])
+        .env("TEST_HBBS", "no")
+        .env_remove("IDESK_CONSOLE_URL")
+        .env_remove("IDESK_SERVER_SECRET")
+        .env_remove("IDESK_POLICY_INTERVAL")
+        .env_remove("CORTENDESK_CONSOLE_URL")
+        .env_remove("CORTENDESK_SERVER_SECRET")
+        .env_remove("CORTENDESK_POLICY_INTERVAL");
+    cmd
+}
+
 fn spawn_hbbs_env(
     dir: &std::path::Path,
     port: i32,
     console: Option<&str>,
     env: &[(&str, &str)],
 ) -> (Hbbs, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hbbs"));
+    let mut cmd = hbbs_command(dir, port);
     cmd.envs(env.iter().copied());
-    cmd.current_dir(dir)
-        .args(["-p", &port.to_string(), "-k", "_"])
-        .env("TEST_HBBS", "no")
-        .env_remove("CORTENDESK_CONSOLE_URL")
-        .env_remove("CORTENDESK_SERVER_SECRET")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
     if let Some(url) = console {
-        cmd.env("CORTENDESK_CONSOLE_URL", url)
-            .env("CORTENDESK_SERVER_SECRET", SECRET)
-            .env("CORTENDESK_POLICY_INTERVAL", "1");
+        cmd.env("IDESK_CONSOLE_URL", url)
+            .env("IDESK_SERVER_SECRET", SECRET)
+            .env("IDESK_POLICY_INTERVAL", "1");
     }
+    launch_hbbs(cmd)
+}
+
+fn launch_hbbs(mut cmd: Command) -> (Hbbs, String) {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().expect("hbbs starts");
     let stdout = child.stdout.take().expect("stdout piped");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -381,6 +396,53 @@ fn ticket(expires_in: i64) -> String {
 
 // ---- tests ------------------------------------------------------------------
 
+#[tokio::test]
+async fn console_aliases_respect_the_priority_of_each_source() {
+    let (url, _console) = start_console(serde_json::json!({ "mode": "approved" }));
+    let dir = tempfile::tempdir().unwrap();
+    // Both files must win over the new environment names. The explicit file
+    // also overrides the working directory's secret.
+    std::fs::write(
+        dir.path().join(".env"),
+        format!("CORTENDESK_CONSOLE_URL={url}\nIDESK_SERVER_SECRET=overridden\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("settings.ini"),
+        format!("cortendesk-server-secret={SECRET}\nIDESK_SERVER_SECRET=\n"),
+    )
+    .unwrap();
+    let mut cmd = hbbs_command(dir.path(), PORT_CONFIG);
+    cmd.args(["-c", "settings.ini"])
+        .env("IDESK_CONSOLE_URL", "http://127.0.0.1:1")
+        .env("IDESK_SERVER_SECRET", "inherited");
+    let (_hbbs, _) = launch_hbbs(cmd);
+    wait_policy(PORT_CONFIG, "mode=approved").await;
+}
+
+#[test]
+fn conflicting_or_incomplete_console_settings_stop_startup_without_logging_values() {
+    let dir = tempfile::tempdir().unwrap();
+    for conflict in [true, false] {
+        // Even if validation regresses, port 1 will stop startup immediately.
+        let mut cmd = hbbs_command(dir.path(), 1);
+        cmd.env("IDESK_SERVER_SECRET", SECRET);
+        if conflict {
+            cmd.env("CORTENDESK_SERVER_SECRET", "different-value")
+                .env("IDESK_CONSOLE_URL", "http://127.0.0.1:1");
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("IDESK_SERVER_SECRET"));
+        assert_eq!(error.contains("Conflicting aliases"), conflict);
+        for log in [&output.stdout, &output.stderr] {
+            let log = String::from_utf8_lossy(log);
+            assert!(!log.contains(SECRET) && !log.contains("different-value"));
+        }
+    }
+}
+
 /// No console link: hbbs behaves exactly as before, and anyone may connect.
 #[tokio::test]
 async fn without_a_console_link_nothing_changes() {
@@ -534,7 +596,16 @@ async fn console_outage_keeps_the_last_policy() {
         "mode": "approved", "allow": ["out-target"], "incoming_only": [], "tokens": {}
     }));
     let dir = tempfile::tempdir().unwrap();
-    let (hbbs, key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    let (hbbs, key) = spawn_hbbs_env(
+        dir.path(),
+        PORT_OUTAGE,
+        None,
+        &[
+            ("CORTENDESK_CONSOLE_URL", &url),
+            ("CORTENDESK_SERVER_SECRET", SECRET),
+            ("CORTENDESK_POLICY_INTERVAL", "1"),
+        ],
+    );
     wait_policy(PORT_OUTAGE, "mode=approved").await;
     sleep(Duration::from_millis(2500)).await;
     assert!(console.lock().unwrap().not_modified > 0, "an unchanged policy answers 304");
@@ -546,10 +617,12 @@ async fn console_outage_keeps_the_last_policy() {
     let mut conn = punch(PORT_OUTAGE, &key, &target.id, "").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
 
-    // Restart with the console still down: the cached snapshot applies.
+    // Restart under the new names with the console down. Keep the same
+    // identity and enforce the snapshot written under the legacy names.
     drop(hbbs);
     sleep(Duration::from_millis(500)).await;
-    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    let (_hbbs, restarted_key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    assert_eq!(restarted_key, key);
     wait_policy(PORT_OUTAGE, "mode=approved").await;
     let target = Peer::register(PORT_OUTAGE, "out-target").await;
     let mut conn = punch(PORT_OUTAGE, &key, &target.id, "").await;

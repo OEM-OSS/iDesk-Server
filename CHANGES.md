@@ -1,16 +1,44 @@
 # Changes from rustdesk-server
 
-This file is the statement of modifications required by section 5(a) of the
-GNU Affero General Public License. It lists every change made to the original
-work, with the date it was made.
+This file records dated modifications under section 5(a) of the GNU Affero
+General Public License. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-**Base:** [rustdesk-server](https://github.com/rustdesk/rustdesk-server) release
-`1.1.17`, up to commit `a7736be` of 2026-08-07, merged in 1.1.1. Forked from
-release `1.1.16`, commit `73523b3`, published 2026-07-21. Copyright of the
-original work remains with its authors; see LICENSE and NOTICE.
+## iDesk Server changes
 
-Versions below are CortenDesk Server versions. They are numbered independently
-of upstream so the two are never mistaken for each other.
+iDesk Server is based on [CortenDesk Server 1.5.1](https://github.com/marcpope/cortendesk-server/tree/v1.5.1)
+(`a0b469e`). The following changes retain that package version.
+
+### Server identity and upgrades (2026-12-22)
+
+- Renamed the Cargo package to `idesk-server` and the three programs to
+  `idesk-hbbs`, `idesk-hbbr` and `idesk-utils`. Updated command help, log
+  messages and the console HTTP User-Agent. Kept the client protocol,
+  ticket formats, data files and ports.
+- Added `IDESK_CONSOLE_URL`, `IDESK_SERVER_SECRET` and
+  `IDESK_POLICY_INTERVAL` with their legacy aliases. Preserved configuration
+  source precedence. Startup rejects incomplete console credentials and
+  conflicting non-empty aliases in the same source.
+- Updated Docker, Compose and systemd service definitions. The standalone
+  image keeps the original executable paths for existing Web builds and
+  the shared `/root` volume. Added upgrade instructions for existing
+  server identities, databases and service directories.
+- Updated integration tests, release packaging, source notices and
+  configuration documentation. Added a manual `validate_only` option
+  to check the image build without publishing it.
+
+### Source distribution and image publishing (2026-12-21)
+
+- Included `libs/hbb_common` at the upstream submodule revision `229b904508`
+  directly in the repository and release source archive.
+- Updated the release workflow to publish `oemoss/idesk-server` for Linux
+  amd64 and arm64 through GitHub Actions. Adjusted scan triggers.
+
+## CortenDesk Server history
+
+The entries below retain the upstream version numbers and attribution.
+CortenDesk Server was forked from [rustdesk-server](https://github.com/rustdesk/rustdesk-server)
+release `1.1.16` (`73523b3`, 2026-07-21). It incorporated release `1.1.17`
+through commit `a7736be` of 2026-08-07 in CortenDesk Server 1.1.1.
 
 ---
 

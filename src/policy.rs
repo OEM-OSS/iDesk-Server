@@ -2,13 +2,13 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
-//! Device access policy from a CortenDesk console, and LAN address reports
+//! Device access policy from an iDesk console, and LAN address reports
 //! back to it.
 //!
 //! The console decides which devices may use this server. hbbs pulls that
 //! decision as a snapshot every few seconds and enforces it from memory, so no
 //! signalling request waits on HTTP. Nothing here runs unless both
-//! `CORTENDESK_CONSOLE_URL` and `CORTENDESK_SERVER_SECRET` are set.
+//! `IDESK_CONSOLE_URL` and `IDESK_SERVER_SECRET` are set.
 //!
 //! Who is asking: a punch hole or relay request names only the target. The
 //! initiator is identified, in order, by a console-signed web client ticket in
@@ -355,20 +355,10 @@ fn save_cache(body: &str) {
 
 /// Start the console link if it is configured. Call from inside the runtime.
 pub fn start() {
-    let url = crate::common::get_arg_opt("CORTENDESK_CONSOLE_URL")
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_owned();
-    let secret = crate::common::get_arg_opt("CORTENDESK_SERVER_SECRET")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if url.is_empty() || secret.is_empty() {
-        log::info!("Console link off: set CORTENDESK_CONSOLE_URL and CORTENDESK_SERVER_SECRET to enforce device policy");
+    let Some((url, secret)) = crate::common::console_link() else {
         return;
-    }
-    let interval = crate::common::get_arg_opt("CORTENDESK_POLICY_INTERVAL")
+    };
+    let interval = crate::common::get_arg_opt("IDESK_POLICY_INTERVAL")
         .and_then(|x| x.trim().parse::<u64>().ok())
         .unwrap_or(5)
         .clamp(1, 300);
@@ -384,17 +374,17 @@ pub fn start() {
             install(snap, String::new(), false);
         }
         None => log::warn!(
-            "Policy: none yet. Every device is allowed until the console at {url} answers"
+            "Policy: none yet. Every device is allowed until the console answers"
         ),
     }
-    log::info!("Console link: {url}, policy every {interval}s");
+    log::info!("Console link: policy every {interval}s");
     tokio::spawn(run(url, secret, Duration::from_secs(interval)));
 }
 
 async fn run(url: String, secret: String, every: Duration) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent(format!("cortendesk-server/{}", crate::version::VERSION))
+        .user_agent(format!("idesk-server/{}", crate::version::VERSION))
         .build()
     {
         Ok(c) => c,
@@ -433,7 +423,7 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let res = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = res.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         if let Ok(mut state) = STATE.write() {
@@ -450,7 +440,7 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body = res.text().await.map_err(|e| e.to_string())?;
+    let body = res.text().await.map_err(|e| e.without_url().to_string())?;
     let snap: Snapshot = serde_json::from_str(&body).map_err(|e| format!("bad policy: {e}"))?;
     save_cache(&body);
     install(snap, etag, true);

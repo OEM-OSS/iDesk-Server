@@ -1,39 +1,43 @@
-CortenDesk Server
-=================
+iDesk Server
+============
 
-This program is a modified version of rustdesk-server:
-
-    https://github.com/rustdesk/rustdesk-server
-
-Copyright of the original work belongs to its authors (Purslane Ltd. and
-contributors). It is licensed under the GNU Affero General Public License,
-version 3, and so is this modified version. The full licence text is in LICENSE.
-
-The modifications made here, and the dates they were made, are listed in
-CHANGES.md, as required by section 5(a) of that licence. Complete corresponding
-source for this program — including these modifications — is published at:
+iDesk Server is a modified version of CortenDesk Server 1.5.1, a fork of
+rustdesk-server. The upstream projects are available at
 
     https://github.com/marcpope/cortendesk-server
+    https://github.com/rustdesk/rustdesk-server
 
-Files this project added outright, such as src/policy.rs,
+The original work belongs to Purslane Ltd. and contributors. CortenDesk
+Server and iDesk Server modifications belong to their respective authors.
+This program is distributed under the GNU Affero General Public License,
+version 3. See LICENSE for the full licence and CHANGES.md for the dated
+statements of modifications.
+
+The corresponding source repository for iDesk Server is
+
+    https://github.com/OEM-OSS/iDesk-Server
+
+Files added by CortenDesk Server, such as src/policy.rs,
 src/stream_connection.rs, tests/access_policy.rs, tests/relay_websocket.rs,
 tests/signalling_handshake.rs and tests/stream_registration.rs, are licensed
 under the AGPL-3.0 as well.
 
 WebSocket and TCP registration for desktop clients (src/stream_connection.rs,
 tests/stream_registration.rs and the matching parts of src/rendezvous_server.rs
-and src/peer.rs) is based on pull request #1 by vk2amv (Lindsay Harvey),
+and src/peer.rs) is based on CortenDesk Server pull request #1 by vk2amv (Lindsay Harvey),
 contributed under the AGPL-3.0. It credits ideas from SctgDesk Server and
 lejianwen/rustdesk-server, both AGPL-3.0 forks of rustdesk-server, and from
 BetterDesk, AGPL-3.0. No code from those projects is included.
 
-libs/hbb_common is a git submodule of https://github.com/rustdesk/hbb_common and
-is used unmodified.
+The source tree includes libs/hbb_common from
+https://github.com/rustdesk/hbb_common at commit
+229b904508364c8997aad0fb5af57effac859f60, vendored from the submodule
+revision used by CortenDesk Server 1.5.1.
 
 Trademarks
 ----------
 
-RustDesk is a trademark of its owners. The AGPL grants no rights to it, and none
-are claimed here. This project is not affiliated with, endorsed by, or supported
-by the RustDesk project. The RustDesk name appears in this software and its
-documentation only to state, factually, which clients it works with.
+RustDesk and CortenDesk are names of their respective owners. No trademark
+rights are claimed. This project is independent of the RustDesk and
+CortenDesk projects. References identify upstream work and compatibility
+with existing clients, deployments and settings.

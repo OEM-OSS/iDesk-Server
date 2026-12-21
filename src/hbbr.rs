@@ -20,17 +20,13 @@ fn main() -> ResultType<()> {
         -k, --key=[KEY] 'Only allow the client with the same key'
         ",
     );
-    let matches = App::new("hbbr")
+    let matches = App::new("idesk-hbbr")
         .version(version::VERSION)
-        .author("CortenDesk — a fork of rustdesk-server <https://github.com/marcpope/cortendesk-server>")
-        .about("CortenDesk Server — relay server for RustDesk clients")
+        .author("iDesk <https://github.com/OEM-OSS/iDesk-Server>")
+        .about("iDesk Server — relay service for iDesk and RustDesk clients")
         .args_from_usage(&args)
         .get_matches();
-    if let Ok(v) = ini::Ini::load_from_file(".env") {
-        if let Some(section) = v.section(None::<String>) {
-            section.iter().for_each(|(k, v)| common::set_arg(k, v));
-        }
-    }
+    common::load_config(None)?;
     if let Some(proxies) = matches.value_of("trusted-proxies") {
         common::set_arg("TRUSTED-PROXIES", proxies);
     }

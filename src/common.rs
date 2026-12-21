@@ -11,6 +11,7 @@ use hbb_common::{
 use ini::Ini;
 use sodiumoxide::crypto::sign;
 use std::{
+    collections::BTreeMap,
     fs,
     io::prelude::*,
     io::Read,
@@ -124,35 +125,104 @@ pub fn set_arg(name: &str, value: &str) {
     std::env::set_var(arg_name(name), value);
 }
 
+const CONSOLE_URL: &str = "IDESK_CONSOLE_URL";
+const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
+
+fn console_key(name: &str) -> Option<&'static str> {
+    match arg_name(name).as_str() {
+        "IDESK-CONSOLE-URL" | "CORTENDESK-CONSOLE-URL" => Some(CONSOLE_URL),
+        "IDESK-SERVER-SECRET" | "CORTENDESK-SERVER-SECRET" => Some(SERVER_SECRET),
+        "IDESK-POLICY-INTERVAL" | "CORTENDESK-POLICY-INTERVAL" => Some("IDESK_POLICY_INTERVAL"),
+        _ => None,
+    }
+}
+
+// Resolve aliases within each source before applying the next one. Looking up
+// IDESK_* first after merging would let an inherited value override a legacy
+// name in a higher-priority file. Never include configuration values in errors.
+fn add_console_arg(
+    layer: &mut BTreeMap<&'static str, String>,
+    key: &'static str,
+    value: &str,
+) -> Result<()> {
+    let value = value.trim();
+    if let Some(previous) = layer.get(key) {
+        if value.is_empty() || previous == value {
+            return Ok(());
+        }
+        if !previous.is_empty() {
+            hbb_common::bail!("Conflicting aliases for {key} in the same configuration source");
+        }
+    }
+    layer.insert(key, value.to_owned());
+    Ok(())
+}
+
+pub fn load_config(config: Option<&str>) -> Result<()> {
+    let mut link = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        if let Some(key) = name.to_str().and_then(console_key) {
+            let value = value.to_str().with_context(|| format!("Invalid text for {key}"))?;
+            add_console_arg(&mut link, key, value)?;
+        }
+    }
+    let dotenv = Path::new(".env").try_exists()?.then_some(".env");
+    for path in dotenv.into_iter().chain(config) {
+        // Parse errors may carry the offending line, including secret values.
+        let file = Ini::load_from_file(path)
+            .map_err(|_| hbb_common::anyhow::anyhow!("Could not read or parse server configuration: {path}"))?;
+        let Some(section) = file.section(None::<String>) else {
+            continue;
+        };
+        let mut layer = BTreeMap::new();
+        for (name, value) in section.iter() {
+            if let Some(key) = console_key(name) {
+                add_console_arg(&mut layer, key, value)?;
+            } else {
+                set_arg(name, value);
+            }
+        }
+        link.extend(layer);
+    }
+
+    let url = link
+        .get(CONSOLE_URL)
+        .is_some_and(|s| !s.trim_end_matches('/').is_empty());
+    let secret = link.get(SERVER_SECRET).is_some_and(|s| !s.is_empty());
+    if url != secret {
+        hbb_common::bail!("Configure both {CONSOLE_URL} and {SERVER_SECRET} or leave both unset");
+    }
+    for (key, value) in link {
+        set_arg(key, &value);
+    }
+    Ok(())
+}
+
+pub fn console_link() -> Option<(String, String)> {
+    let url = get_arg(CONSOLE_URL).trim_end_matches('/').to_owned();
+    let secret = get_arg(SERVER_SECRET);
+    if url.is_empty() || secret.is_empty() {
+        log::info!("Console link off: set {CONSOLE_URL} and {SERVER_SECRET} to enable it");
+        return None;
+    }
+    Some((url, secret))
+}
+
 #[allow(dead_code)]
-pub fn init_args(args: &str, name: &str, about: &str) {
+pub fn init_args(args: &str, name: &str, about: &str) -> Result<()> {
     let matches = App::new(name)
         .version(crate::version::VERSION)
-        .author("CortenDesk — a fork of rustdesk-server <https://github.com/marcpope/cortendesk-server>")
+        .author("iDesk <https://github.com/OEM-OSS/iDesk-Server>")
         .about(about)
         .args_from_usage(args)
         .get_matches();
-    if let Ok(v) = Ini::load_from_file(".env") {
-        if let Some(section) = v.section(None::<String>) {
-            section
-                .iter()
-                .for_each(|(k, v)| set_arg(k, v));
-        }
-    }
-    if let Some(config) = matches.value_of("config") {
-        if let Ok(v) = Ini::load_from_file(config) {
-            if let Some(section) = v.section(None::<String>) {
-                section
-                    .iter()
-                    .for_each(|(k, v)| set_arg(k, v));
-            }
-        }
-    }
+    load_config(matches.value_of("config"))?;
     for (k, v) in matches.args {
         if let Some(v) = v.vals.first() {
             set_arg(k, &v.to_string_lossy());
         }
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -523,30 +593,30 @@ mod tests {
     #[test]
     fn argument_names_ignore_case_and_separator() {
         let aliases = [
-            "RUSTDESK-CONFIG-ALIAS-TEST",
-            "RUSTDESK_CONFIG_ALIAS_TEST",
-            "rustdesk-config-alias-test",
-            "rustdesk_config_alias_test",
-            "RustDesk_Config-Alias_Test",
+            "IDESK-CONFIG-ALIAS-TEST",
+            "IDESK_CONFIG_ALIAS_TEST",
+            "idesk-config-alias-test",
+            "idesk_config_alias_test",
+            "iDesk_Config-Alias_Test",
         ];
         for alias in aliases {
             std::env::remove_var(alias);
         }
         for alias in aliases {
             std::env::set_var(alias, alias);
-            assert_eq!(get_arg("RUSTDESK_CONFIG_ALIAS_TEST"), alias);
+            assert_eq!(get_arg("IDESK_CONFIG_ALIAS_TEST"), alias);
             std::env::remove_var(alias);
         }
-        set_arg("rustdesk_config_alias_test", "normalized");
+        set_arg("idesk_config_alias_test", "normalized");
         assert_eq!(
-            std::env::var("RUSTDESK-CONFIG-ALIAS-TEST").unwrap(),
+            std::env::var("IDESK-CONFIG-ALIAS-TEST").unwrap(),
             "normalized"
         );
-        std::env::set_var("RUSTDESK_CONFIG_ALIAS_TEST", "inherited");
-        set_arg("rustdesk-config-alias-test", "higher-priority");
-        assert_eq!(get_arg("rustdesk_config_alias_test"), "higher-priority");
-        std::env::remove_var("RUSTDESK-CONFIG-ALIAS-TEST");
-        std::env::remove_var("RUSTDESK_CONFIG_ALIAS_TEST");
+        std::env::set_var("IDESK_CONFIG_ALIAS_TEST", "inherited");
+        set_arg("idesk-config-alias-test", "higher-priority");
+        assert_eq!(get_arg("idesk_config_alias_test"), "higher-priority");
+        std::env::remove_var("IDESK-CONFIG-ALIAS-TEST");
+        std::env::remove_var("IDESK_CONFIG_ALIAS_TEST");
     }
 
     fn xff(values: &[&str]) -> tungstenite::http::HeaderMap {
@@ -683,7 +753,7 @@ mod tests {
     fn private_key_file_permissions() {
         use std::process::Command;
 
-        const CHILD_ENV: &str = "CORTENDESK_PRIVATE_KEY_TEST_CHILD";
+        const CHILD_ENV: &str = "IDESK_PRIVATE_KEY_TEST_CHILD";
         const CHILD_COMPLETED: &str = "private_key_test_child_completed";
         const TEST_NAME: &str = "common::tests::private_key_file_permissions";
         if std::env::var_os(CHILD_ENV).is_some() {

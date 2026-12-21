@@ -43,7 +43,7 @@ async fn spawn_hbbr(dir: &std::path::Path) -> Hbbr {
 }
 
 async fn spawn_hbbr_on(dir: &std::path::Path, port: i32) -> Hbbr {
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", KEY])
         .env_remove("KEY")

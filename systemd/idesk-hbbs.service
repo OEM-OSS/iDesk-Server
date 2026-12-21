@@ -1,0 +1,19 @@
+[Unit]
+Description=iDesk Signal Server
+
+[Service]
+Type=simple
+# Do not initialise a second identity beside an unmigrated installation.
+ExecStartPre=/bin/sh -c 'test -s id_ed25519 || { test ! -e /var/lib/rustdesk-server/id_ed25519 && test ! -e db_v2.sqlite3; }'
+LimitNOFILE=1000000
+ExecStart=/usr/bin/idesk-hbbs -k _
+StateDirectory=idesk-server
+LogsDirectory=idesk-server
+WorkingDirectory=/var/lib/idesk-server/
+Restart=always
+StandardOutput=append:/var/log/idesk-server/hbbs.log
+StandardError=append:/var/log/idesk-server/hbbs.error
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

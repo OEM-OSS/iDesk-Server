@@ -10,7 +10,7 @@ use std::{
 fn print_help() {
     println!(
         "Usage:
-    cortendesk-utils [command]\n
+    idesk-utils [command]\n
 Available Commands:
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
@@ -110,11 +110,11 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) 
 
     // port check TCP (UDP is hard to check)
     doctor_tcp(server_ip_address, "21114", "API");
-    doctor_tcp(server_ip_address, "21115", "hbbs extra port for nat test");
-    doctor_tcp(server_ip_address, "21116", "hbbs");
-    doctor_tcp(server_ip_address, "21117", "hbbr tcp");
-    doctor_tcp(server_ip_address, "21118", "hbbs websocket");
-    doctor_tcp(server_ip_address, "21119", "hbbr websocket");
+    doctor_tcp(server_ip_address, "21115", "idesk-hbbs extra port for nat test");
+    doctor_tcp(server_ip_address, "21116", "idesk-hbbs");
+    doctor_tcp(server_ip_address, "21117", "idesk-hbbr tcp");
+    doctor_tcp(server_ip_address, "21118", "idesk-hbbs websocket");
+    doctor_tcp(server_ip_address, "21119", "idesk-hbbr websocket");
 
     // TODO: key check
 }

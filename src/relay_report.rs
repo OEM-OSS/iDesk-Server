@@ -2,7 +2,7 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
-//! Relay sessions reported to a CortenDesk console (issue #130).
+//! Relay sessions reported to an iDesk console (issue #130).
 //!
 //! A device's connection audit does not say how the session got through, and
 //! a punch hole can still end up here. This relay is the only place that
@@ -11,8 +11,8 @@
 //! the device's own record of the connection.
 //!
 //! Reports are queued and sent in batches every few seconds, so relaying never
-//! waits on HTTP. Nothing here runs unless both `CORTENDESK_CONSOLE_URL` and
-//! `CORTENDESK_SERVER_SECRET` are set.
+//! waits on HTTP. Nothing here runs unless both `IDESK_CONSOLE_URL` and
+//! `IDESK_SERVER_SECRET` are set.
 
 use hbb_common::{log, tokio};
 use serde_derive::Serialize;
@@ -63,21 +63,11 @@ fn now_secs() -> u64 {
 }
 
 pub fn start() {
-    let url = crate::common::get_arg_opt("CORTENDESK_CONSOLE_URL")
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_owned();
-    let secret = crate::common::get_arg_opt("CORTENDESK_SERVER_SECRET")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if url.is_empty() || secret.is_empty() {
-        log::info!("Console link off: set CORTENDESK_CONSOLE_URL and CORTENDESK_SERVER_SECRET to report relay sessions");
+    let Some((url, secret)) = crate::common::console_link() else {
         return;
-    }
+    };
     ON.store(true, Ordering::SeqCst);
-    log::info!("Console link: {url}, relay sessions reported every {}s", EVERY.as_secs());
+    log::info!("Console link: relay sessions reported every {}s", EVERY.as_secs());
     tokio::spawn(run(url, secret));
 }
 
@@ -131,7 +121,7 @@ fn queue(session: Session) {
 async fn run(url: String, secret: String) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent(format!("cortendesk-server/{}", crate::version::VERSION))
+        .user_agent(format!("idesk-server/{}", crate::version::VERSION))
         .build()
     {
         Ok(c) => c,
