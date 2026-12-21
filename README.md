@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" width="88" height="88" alt="iDesk">
+
 # iDesk Server
 
 iDesk Server handles device registration, connection setup and relaying for
