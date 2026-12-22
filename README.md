@@ -147,6 +147,12 @@ missing, stop and locate the original before starting either service.
    configured database), any `.env` and `policy_snapshot.json` still refer
    to the same installation. Preserve the console link secret and proxy
    settings. Keep private files out of source control and logs.
+   The supplied units and Compose commands pass `-k _` to both processes.
+   If the old installation supplied its identity only through `KEY`, keep
+   the original launch settings until you can provision the matching key
+   files offline. Verify the public key before retiring the old setting.
+   An explicit file key flag conflicts with a non-empty custom `KEY`.
+   A completely empty mount still looks like a fresh installation.
 4. Start the ID server, compare its public key fingerprint with the saved
    one, then start the relay. Check existing device IDs, policy enforcement,
    direct connections and a forced relay session. To roll back, stop both

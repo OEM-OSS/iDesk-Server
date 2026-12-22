@@ -44,6 +44,7 @@ fn main() -> ResultType<()> {
         .args_from_usage(&args)
         .get_matches();
     common::load_config(None)?;
+    common::check_key_override(matches.value_of("key"))?;
     if let Some(proxies) = matches.value_of("trusted-proxies") {
         common::set_arg("TRUSTED-PROXIES", proxies);
     }

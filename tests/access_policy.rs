@@ -422,6 +422,80 @@ async fn console_aliases_respect_the_priority_of_each_source() {
 }
 
 #[test]
+fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".env");
+    let preflight = env!("CARGO_BIN_EXE_idesk-utils");
+    for program in [
+        preflight,
+        env!("CARGO_BIN_EXE_idesk-hbbs"),
+        env!("CARGO_BIN_EXE_idesk-hbbr"),
+    ] {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(dir.path())
+            .env("IDESK_MANAGED_SERVER", "1")
+            .env("IDESK_CONSOLE_URL", "http://127.0.0.1:8080")
+            .env("IDESK_SERVER_SECRET", SECRET)
+            .env_remove("CORTENDESK_CONSOLE_URL")
+            .env_remove("CORTENDESK_SERVER_SECRET")
+            .env_remove("KEY");
+        if program == preflight {
+            cmd.arg("check-config");
+        } else {
+            // An invalid port prevents a long-running child if validation regresses.
+            cmd.args(["-p", "0", "-k", "_"]);
+        }
+        for (line, field) in [
+            ("db-url=previous.sqlite", "DB_URL"),
+            ("CORTENDESK_CONSOLE_URL=http://previous.invalid", "IDESK_CONSOLE_URL"),
+            ("cortendesk-server-secret=previous-secret", "IDESK_SERVER_SECRET"),
+            ("IDESK_SERVER_SECRET=previous-secret", "IDESK_SERVER_SECRET"),
+            ("KEY=previous-key", "KEY"),
+        ] {
+            std::fs::write(&file, format!("IDESK_MANAGED_SERVER=0\n{line}\n")).unwrap();
+            let output = cmd.output().unwrap();
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(field), "{field} was not rejected by {program}");
+            for log in [&output.stdout, &output.stderr] {
+                let log = String::from_utf8_lossy(log);
+                assert!(!log.contains(SECRET) && !log.contains("previous"));
+            }
+        }
+        if program == preflight {
+            for db in ["", "db_v2.sqlite3", "./db_v2.sqlite3"] {
+                std::fs::write(
+                    &file,
+                    format!("DB_URL={db}\nCORTENDESK_CONSOLE_URL=http://127.0.0.1:8080/\n\
+                             IDESK_SERVER_SECRET=\nCORTENDESK_SERVER_SECRET={SECRET}\n\
+                             RELAY_SERVERS=relay.example.org\nSINGLE_BANDWIDTH=50\nKEY=_\n"),
+                )
+                .unwrap();
+                assert!(cmd.output().unwrap().status.success());
+            }
+            // The explicit Web marker is never taken from a standalone server file.
+            std::fs::write(&file, "IDESK_MANAGED_SERVER=1\nDB_URL=custom.sqlite\nKEY=custom\n").unwrap();
+            cmd.env_remove("IDESK_MANAGED_SERVER");
+            assert!(cmd.output().unwrap().status.success());
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_standalone_file_key_flag_cannot_hide_a_legacy_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = hbbs_command(dir.path(), 0)
+        .env("KEY", "old-deployment-key")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && error.contains("conflicts with KEY"));
+    assert!(!error.contains("old-deployment-key"));
+    assert!(!dir.path().join("id_ed25519").exists());
+}
+
+#[test]
 fn conflicting_or_incomplete_console_settings_stop_startup_without_logging_values() {
     let dir = tempfile::tempdir().unwrap();
     for conflict in [true, false] {

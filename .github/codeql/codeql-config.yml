@@ -1,9 +1,7 @@
 # CodeQL configuration, read by .github/workflows/codeql.yml.
-name: CortenDesk Server CodeQL config
+name: iDesk Server CodeQL config
 
-# libs/hbb_common is RustDesk's shared library, used unmodified as a git
-# submodule (see NOTICE). Its alerts are about client code and test vectors
-# this project does not change; report them upstream instead. Everything
-# else in the repository is scanned.
+# libs/hbb_common is a vendored snapshot of the upstream shared library
+# (see NOTICE). Keep its client code and test vectors out of this scan.
 paths-ignore:
   - libs/hbb_common

@@ -137,6 +137,29 @@ pub fn set_arg(name: &str, value: &str) {
 
 const CONSOLE_URL: &str = "IDESK_CONSOLE_URL";
 const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
+pub(crate) const PEER_DATABASE: &str = "./db_v2.sqlite3";
+
+fn sqlite_path(db: &str) -> &Path {
+    let filename = db
+        .strip_prefix("sqlite://")
+        .or_else(|| db.strip_prefix("sqlite:"))
+        .unwrap_or(db);
+    Path::new(filename.split_once('?').map_or(filename, |(name, _)| name))
+}
+
+fn check_managed_database(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let path = sqlite_path(value);
+    if path != Path::new(PEER_DATABASE)
+        && path != Path::new("db_v2.sqlite3")
+        && path != std::env::current_dir()?.join("db_v2.sqlite3")
+    {
+        hbb_common::bail!("DB_URL conflicts with the managed iDesk Web peer database");
+    }
+    Ok(())
+}
 
 fn console_key(name: &str) -> Option<&'static str> {
     match arg_name(name).as_str() {
@@ -169,12 +192,24 @@ fn add_console_arg(
 }
 
 pub fn load_config(config: Option<&str>) -> Result<()> {
+    // Only the Web entrypoint enables this. A legacy .env cannot opt in or out.
+    let managed = matches!(std::env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1"));
     let mut link = BTreeMap::new();
     for (name, value) in std::env::vars_os() {
         if let Some(key) = name.to_str().and_then(console_key) {
             let value = value.to_str().with_context(|| format!("Invalid text for {key}"))?;
             add_console_arg(&mut link, key, value)?;
         }
+    }
+    if managed {
+        for key in [CONSOLE_URL, SERVER_SECRET] {
+            let value = link.get(key).map(String::as_str).unwrap_or_default();
+            if value.is_empty() || (key == CONSOLE_URL && value.trim_end_matches('/').is_empty()) {
+                hbb_common::bail!("Missing managed {key} in the iDesk Web environment");
+            }
+        }
+        // The Web backup and restore routines use this path in the server directory.
+        set_arg("DB_URL", PEER_DATABASE);
     }
     let dotenv = Path::new(".env").try_exists()?.then_some(".env");
     for path in dotenv.into_iter().chain(config) {
@@ -188,8 +223,26 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
         for (name, value) in section.iter() {
             if let Some(key) = console_key(name) {
                 add_console_arg(&mut layer, key, value)?;
+            } else if managed && arg_name(name) == "DB-URL" {
+                check_managed_database(value.trim())?;
             } else {
                 set_arg(name, value);
+            }
+        }
+        if managed {
+            for key in [CONSOLE_URL, SERVER_SECRET] {
+                let Some(value) = layer.get(key).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let expected = &link[key];
+                let matches = if key == CONSOLE_URL {
+                    value.trim_end_matches('/') == expected.trim_end_matches('/')
+                } else {
+                    value == expected
+                };
+                if !matches {
+                    hbb_common::bail!("{key} in {path} conflicts with the managed iDesk Web environment");
+                }
             }
         }
         // An empty template in a higher-priority file must not silently
@@ -220,6 +273,19 @@ pub fn console_link() -> Option<(String, String)> {
     Some((url, secret))
 }
 
+// Old standalone services could supply the identity solely through KEY.
+// Never silently switch that installation to a new, file-based identity.
+pub fn check_key_override(explicit: Option<&str>) -> Result<()> {
+    if matches!(explicit, Some("_" | "-"))
+        && !matches!(get_arg("KEY").trim(), "" | "_" | "-")
+    {
+        hbb_common::bail!(
+            "File-based -k conflicts with KEY. Verify the original identity before removing KEY or the command-line override."
+        );
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn init_args(args: &str, name: &str, about: &str) -> Result<()> {
     let matches = App::new(name)
@@ -229,6 +295,7 @@ pub fn init_args(args: &str, name: &str, about: &str) -> Result<()> {
         .args_from_usage(args)
         .get_matches();
     load_config(matches.value_of("config"))?;
+    check_key_override(matches.value_of("key"))?;
     for (k, v) in matches.args {
         if let Some(v) = v.vals.first() {
             set_arg(k, &v.to_string_lossy());
@@ -431,6 +498,10 @@ fn write_public_key(path: &str, pk: &str, required: bool) -> ResultType<()> {
 }
 
 pub fn gen_sk(wait: u64) -> ResultType<(String, Option<sign::SecretKey>)> {
+    gen_sk_for_db(wait, PEER_DATABASE)
+}
+
+pub(crate) fn gen_sk_for_db(wait: u64, db: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
     let sk_file = "id_ed25519";
     let pub_file = format!("{sk_file}.pub");
     if wait > 0 && !std::path::Path::new(sk_file).exists() {
@@ -452,6 +523,15 @@ pub fn gen_sk(wait: u64) -> ResultType<(String, Option<sign::SecretKey>)> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).context("Failed to open private key"),
+    }
+    let db_path = sqlite_path(db);
+    if Path::new(&pub_file).try_exists()?
+        || Path::new("policy_snapshot.json").try_exists()?
+        || (db_path.try_exists()? && fs::metadata(db_path)?.len() != 0)
+    {
+        hbb_common::bail!(
+            "Existing server data without id_ed25519. Restore the original private key and verify the data mount before starting."
+        );
     }
     let gen_func = || {
         let (tmp, sk) = sign::gen_keypair();
@@ -845,10 +925,24 @@ mod tests {
         let pub_file = "id_ed25519.pub";
         let pub_mode = || fs::metadata(pub_file).unwrap().permissions().mode() & 0o777;
         let mismatched_key = base64::encode(sign::gen_keypair().0);
-        // A stale .pub without a private key: a new pair is made and the
-        // .pub rewritten to match it.
+        // Losing only the private key must never silently replace the identity.
         fs::write(pub_file, &mismatched_key).unwrap();
+        assert!(gen_sk(0).is_err());
+        assert!(!Path::new(sk_file).exists());
+        assert_eq!(fs::read_to_string(pub_file).unwrap(), mismatched_key);
+        fs::remove_file(pub_file).unwrap();
+        for marker in [PEER_DATABASE, "policy_snapshot.json"] {
+            fs::write(marker, b"previous").unwrap();
+            assert!(gen_sk(0).is_err());
+            assert!(!Path::new(sk_file).exists() && !Path::new(pub_file).exists());
+            fs::remove_file(marker).unwrap();
+        }
+        fs::write("other.sqlite", b"previous").unwrap();
+        assert!(gen_sk_for_db(0, "sqlite://other.sqlite?mode=rw").is_err());
+        assert!(!Path::new(sk_file).exists());
+        fs::write(PEER_DATABASE, b"").unwrap();
         let public_key = gen_sk(0).unwrap().0;
+        fs::remove_file(PEER_DATABASE).unwrap();
         assert_ne!(public_key, mismatched_key);
         assert_eq!(fs::read_to_string(pub_file).unwrap(), public_key);
         assert_eq!(pub_mode(), PUBLIC_KEY_FILE_MODE);

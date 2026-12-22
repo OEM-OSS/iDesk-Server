@@ -12,6 +12,7 @@ fn print_help() {
         "Usage:
     idesk-utils [command]\n
 Available Commands:
+    check-config                                 Check the server environment and working-directory .env
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
     doctor host[:port]                           Check default TCP ports or one explicit endpoint"
@@ -170,6 +171,18 @@ fn main() {
 
     let command = args[1].to_lowercase();
     match command.as_str() {
+        "check-config" => {
+            let check = idesk_server::common::load_config(None).and_then(|()| {
+                if matches!(env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1")) {
+                    idesk_server::common::check_key_override(Some("_"))?;
+                }
+                Ok(())
+            });
+            if let Err(err) = check {
+                eprintln!("Server configuration error: {err}");
+                process::exit(1);
+            }
+        }
         "genkeypair" => gen_keypair(),
         "validatekeypair" => {
             if args.len() <= 3 {

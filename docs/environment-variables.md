@@ -38,7 +38,7 @@ accepts 1–65533 and takes precedence over the shared setting.
 | `RMEM` | `-M`, `--rmem` | `0` (system default) | UDP receive‑buffer size in bytes. Raise the OS limit first: `sudo sysctl -w net.core.rmem_max=52428800`. |
 | *(config file)* | `-c`, `--config` | *(none)* | Path to an extra INI config file (see precedence above). |
 | `TEST_HBBS` 🅴 | *(none)* | *(auto)* | UDP self‑test target checked at start‑up. Set to `no` to skip the check (useful behind some NATs/proxies), or to an explicit `host:port`. |
-| `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` forces every session through a relay (disables direct/hole‑punched connections). At runtime, send `always-use-relay Y` or `always-use-relay N` to the `idesk-hbbs` [loopback console](#runtime-console). |
+| `ALWAYS_USE_RELAY` 🅴 | *(none)* | `N` | `Y` signals symmetric NAT and suppresses UDP and IPv6 hole punching. LAN address discovery and WebRTC signalling remain separate paths. Verify the actual transport in session reports when relay use matters. Toggle with `always-use-relay Y` or `always-use-relay N` on the `idesk-hbbs` [loopback console](#runtime-console). |
 | `DB_URL` 🅴 | *(none)* | `./db_v2.sqlite3` | Path/URL of the SQLite database file. See [Database](#database). |
 | `MAX_DATABASE_CONNECTIONS` 🅴 | *(none)* | `1` | Size of the SQLite connection pool. |
 | `MAX_NEW_IDS_PER_IP` | `--max-new-ids-per-ip` | `300` | **Available since 1.4.0.** Distinct IDs that may register from one client IP. Past it, a new ID from that IP gets `TOO_FREQUENT` and stays offline, so connecting to it reports "ID does not exist"; IDs already counted keep working. The count starts over after 24 hours with no registration from that IP, or 24 hours after the limit was reached. Raise it when many machines share one public IP. Check or clear an IP with `ip-blocker <ip> [-]` on the [console](#runtime-console). |
@@ -85,6 +85,15 @@ The INI reader treats inline `#` and `;` in values as literal characters.
 Place comments on their own lines. Conflicting
 non-empty aliases for any of the three settings prevent startup. Keep the
 same shared secret on both sides when upgrading.
+
+The embedded iDesk Web entrypoint sets `IDESK_MANAGED_SERVER=1` in the
+process environment. In this mode, the peer database is `db_v2.sqlite3` in
+the server working directory. A conflicting `DB_URL`, console URL or
+server secret in the server's `.env` stops startup, including legacy
+aliases. Empty placeholders are ignored. Relay addresses, bandwidth and
+the policy interval remain configurable. The entrypoint uses
+`idesk-utils check-config` for preflight and both daemons repeat the checks.
+Standalone deployments retain the normal precedence described above.
 
 ## Relay bandwidth / QoS
 
@@ -166,9 +175,14 @@ owns it. It answers one line:
 
 ## Database
 
-At runtime the database location comes from **`DB_URL`** (default
-`./db_v2.sqlite3`). If unset, `idesk-hbbs` creates the SQLite file in its working
-directory.
+At runtime the standalone database location comes from **`DB_URL`**.
+The default is `./db_v2.sqlite3` in the working directory on Linux and
+in debug builds. Release builds on Windows use the local data directory
+for `idesk-server` (normally `%LOCALAPPDATA%\idesk-server\data\db_v2.sqlite3`).
+If the previous database exists under the RustDesk configuration directory,
+startup requires an explicit `DB_URL`. Keep using the original database or
+move a verified copy with its sidecar files while the server is stopped.
+The server never copies or renames that database automatically.
 
 > **Do not confuse `DB_URL` with `DATABASE_URL`.** The `DATABASE_URL` entry in
 > the repository's `.env` is used **only at compile time** by `sqlx` to check SQL
@@ -203,6 +217,14 @@ The ID server defaults to `-`. The relay binary defaults to an empty
 key, which lets clients use it without a matching key. The supplied
 Compose and systemd configurations explicitly pass `-k _` to both
 services so they use the same files and validate the client key.
+If a non-empty `KEY` other than `-` or `_` is also configured, an explicit
+`-k _` or `-k -` stops startup. Follow the [upgrade steps](../README.md#upgrading-an-existing-server)
+to preserve the original identity.
+
+With file-based keys, a missing private key alongside an existing public
+key, policy snapshot or non-empty peer database stops startup. Restore the
+original private key and check the mount. Fresh directories and an empty
+peer database without these identity files still allow first-time setup.
 
 To supply your own key pair, place `id_ed25519` and `id_ed25519.pub` in the
 process's **current working directory** before first start. That directory may

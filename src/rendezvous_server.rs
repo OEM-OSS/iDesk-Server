@@ -406,10 +406,12 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         crate::common::validate_port(port, 3)?;
         init_trusted_proxies()?;
-        let (key, sk) = Self::get_server_sk(key)?;
+        // Check the original database location before creating any identity files.
+        let db = database_url()?;
+        let (key, sk) = Self::get_server_sk(key, &db)?;
         let nat_port = port - 1;
         let ws_port = port + 2;
-        let pm = PeerMap::new().await?;
+        let pm = PeerMap::new(&db).await?;
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
@@ -2299,7 +2301,7 @@ impl RendezvousServer {
     }
 
     #[inline]
-    fn get_server_sk(key: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
+    fn get_server_sk(key: &str, db: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
         let mut out_sk = None;
         let mut key = key.to_owned();
         if let Ok(sk) = base64::decode(&key) {
@@ -2313,7 +2315,7 @@ impl RendezvousServer {
         }
 
         if key.is_empty() || key == "-" || key == "_" {
-            let (pk, sk) = crate::common::gen_sk(0)?;
+            let (pk, sk) = crate::common::gen_sk_for_db(0, db)?;
             out_sk = sk;
             if !key.is_empty() {
                 key = pk;

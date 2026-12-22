@@ -103,26 +103,40 @@ pub(crate) struct PeerMap {
     pub(crate) db: database::Database,
 }
 
+#[cfg(any(test, all(windows, not(debug_assertions))))]
+fn windows_database(directory: &std::path::Path, legacy: &std::path::Path) -> ResultType<String> {
+    if legacy.try_exists()? {
+        hbb_common::bail!(
+            "Previous Windows peer database found. Set DB_URL explicitly to keep the original database or select a verified offline copy."
+        );
+    }
+    let db = directory.join("db_v2.sqlite3");
+    let db = db.to_str().ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid database path"))?;
+    std::fs::create_dir_all(directory)?;
+    Ok(db.to_owned())
+}
+
+pub(crate) fn database_url() -> ResultType<String> {
+    if let Some(db) = get_arg_opt("DB_URL") {
+        return Ok(db);
+    }
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        let project = hbb_common::directories_next::ProjectDirs::from("", "", "idesk-server")
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("No Windows data directory. Set DB_URL."))?;
+        // Only inspect the previous path. icon_path() would create a client directory.
+        let legacy = hbb_common::config::Config::path("db_v2.sqlite3");
+        windows_database(project.data_local_dir(), &legacy)
+    }
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    Ok(PEER_DATABASE.to_owned())
+}
+
 impl PeerMap {
-    pub(crate) async fn new() -> ResultType<Self> {
-        let db = get_arg_opt("DB_URL").unwrap_or_else(|| {
-            let mut db = "db_v2.sqlite3".to_owned();
-            #[cfg(all(windows, not(debug_assertions)))]
-            {
-                if let Some(path) = hbb_common::config::Config::icon_path().parent() {
-                    db = format!("{}\\{}", path.to_str().unwrap_or("."), db);
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                db = format!("./{db}");
-            }
-            db
-        });
-        log::info!("DB_URL={}", db);
+    pub(crate) async fn new(db: &str) -> ResultType<Self> {
         let pm = Self {
             map: Default::default(),
-            db: database::Database::new(&db).await?,
+            db: database::Database::new(db).await?,
         };
         Ok(pm)
     }
@@ -337,6 +351,22 @@ pub(crate) fn ip_blocker_allows(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn windows_database_requires_a_choice_before_switching_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("idesk-server").join("data");
+        let legacy = root.path().join("legacy").join("db_v2.sqlite3");
+        std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"original").unwrap();
+        assert!(windows_database(&directory, &legacy).is_err());
+        assert!(!directory.exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"original");
+        std::fs::remove_file(&legacy).unwrap();
+        let db = windows_database(&directory, &legacy).unwrap();
+        assert_eq!(std::path::Path::new(&db), directory.join("db_v2.sqlite3"));
+        assert!(directory.is_dir() && !legacy.exists());
+    }
 
     fn ago(secs: u64) -> Instant {
         Instant::now() - Duration::from_secs(secs)

@@ -10,6 +10,11 @@ iDesk Server is based on [CortenDesk Server 1.5.1](https://github.com/marcpope/c
 
 ### Server identity and upgrades (2026-12-22)
 
+- Isolated the Windows peer database from the client configuration and
+  required an explicit path when the previous database exists. Guarded
+  file-based startup against replacing a missing identity on an existing
+  installation. Added managed configuration checks for iDesk Web and
+  the `idesk-utils check-config` preflight command.
 - Renamed the Cargo package to `idesk-server` and the three programs to
   `idesk-hbbs`, `idesk-hbbr` and `idesk-utils`. Updated command help, log
   messages and the console HTTP User-Agent. Kept the client protocol,
