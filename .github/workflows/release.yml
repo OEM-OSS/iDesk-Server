@@ -56,10 +56,11 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -eu
+          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
           name="idesk-server-${TAG}-src"
           prefix="idesk-server-${TAG}/"
           git archive --format=tar --prefix="$prefix" HEAD | gzip -9n > "$name.tar.gz"
-          tar -tzf "$name.tar.gz" | grep -qx "${prefix}libs/hbb_common/Cargo.toml"
+          tar -tzf "$name.tar.gz" | grep -Fx "${prefix}libs/hbb_common/Cargo.toml"
           gh release upload "$TAG" "$name.tar.gz" --clobber
 
   build:
@@ -102,12 +103,14 @@ jobs:
       - name: Attach binaries to the release
         if: github.event_name == 'release'
         run: |
-          tar -czf idesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz \
+          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
+          archive="idesk-server-${TAG}-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "$archive" \
             -C bin/${{ matrix.arch }} idesk-hbbs idesk-hbbr idesk-utils
-          gh release upload "${{ github.event.release.tag_name }}" \
-            idesk-server-${{ github.event.release.tag_name }}-linux-${{ matrix.arch }}.tar.gz --clobber
+          gh release upload "$TAG" "$archive" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
 
   image:
     name: Image
@@ -149,45 +152,37 @@ jobs:
 
       - name: Work out the tags
         id: tags
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
         run: |
           set -eu
-          if [ "${{ github.event_name }}" = "release" ]; then
-            version="${{ github.event.release.tag_name }}"
-            version="${version#v}"
-            push_rolling="false"
-            if [ "${{ github.event.release.prerelease }}" = "false" ]; then
-              push_rolling="true"
-            fi
+          push_rolling=false
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            version="${RELEASE_TAG#v}"
+            if [ "$PRERELEASE" = false ]; then push_rolling=true; fi
+          elif [ "$GITHUB_REF" != refs/heads/main ]; then
+            # Manual runs outside main only publish isolated candidates.
+            version="test-${GITHUB_SHA::12}"
           else
-            input_ver="${{ inputs.version }}"
-            input_ver="${input_ver#v}"
-            if [ -n "$input_ver" ]; then
-              version="$input_ver"
-            else
+            version="${REQUESTED_VERSION#v}"
+            if [ -z "$version" ]; then
               version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
             fi
-            push_rolling="${{ inputs.push_latest }}"
+            push_rolling="$PUSH_LATEST"
           fi
 
-          if [ -z "$version" ]; then
-            echo "Failed to determine image version" >&2
+          if [[ ! "$version" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$version" == latest ]]; then
+            echo "Invalid or reserved image version" >&2
             exit 1
-          fi
-
-          # Manual runs outside main use isolated candidate tags.
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" = refs/heads/test ]; then
-            version="test-${GITHUB_SHA::12}"
-            push_rolling=false
           fi
           tags="${HUB_IMAGE}:${version},${HUB_IMAGE}:sha-${GITHUB_SHA::7}"
           if [ "$push_rolling" = "true" ]; then
-            case "$version" in
-              *.*.*)
-                major="${version%%.*}"
-                minor="${version%.*}"
-                tags="${tags},${HUB_IMAGE}:${major},${HUB_IMAGE}:${minor}"
-                ;;
-            esac
+            if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              tags="${tags},${HUB_IMAGE}:${BASH_REMATCH[1]},${HUB_IMAGE}:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            fi
             tags="${tags},${HUB_IMAGE}:latest"
           fi
           echo "Computed tags: $tags"

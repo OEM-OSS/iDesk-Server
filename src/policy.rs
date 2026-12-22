@@ -16,12 +16,15 @@
 //! clients), or by its public IP matched against peers registered from that IP
 //! in the last 30 seconds.
 
+use crate::common::report::{self, Outcome};
 use hbb_common::{log, tokio};
 use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
     collections::{HashMap, HashSet},
+    io::{self, Write},
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -29,11 +32,13 @@ use std::{
 /// Last good snapshot, kept in the working directory next to the key pair so a
 /// restart with the console down still enforces it.
 const SNAPSHOT_FILE: &str = "policy_snapshot.json";
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer counts as registered from an IP for this long. Matches REG_TIMEOUT.
 const REG_WINDOW: Duration = Duration::from_secs(30);
 /// Report an unchanged LAN address again only after this long.
 const LOCAL_ADDR_RESEND: Duration = Duration::from_secs(600);
 const MAX_PENDING_REPORTS: usize = 5000;
+const MAX_SENT_REPORTS: usize = 10_000;
 const TICKET_PREFIX: &str = "cdw1";
 /// A ticket bound to one target device (console share links).
 const BOUND_TICKET_PREFIX: &str = "cdw2";
@@ -112,6 +117,25 @@ struct Seen {
 struct Reports {
     pending: HashMap<String, (IpAddr, u64)>,
     sent: HashMap<String, (IpAddr, Instant)>,
+}
+
+impl Reports {
+    fn finish(&mut self, row: AddrReport, result: Outcome) {
+        match result {
+            Outcome::Sent => {
+                // At capacity an uncached ID may be reported again. Avoid
+                // discarding new addresses just to keep deduplication state.
+                if self.sent.len() < MAX_SENT_REPORTS || self.sent.contains_key(&row.id) {
+                    self.sent.insert(row.id, (row.ip, Instant::now()));
+                }
+            }
+            Outcome::Retry if self.pending.len() < MAX_PENDING_REPORTS => {
+                // A newer address received during the request takes priority.
+                self.pending.entry(row.id).or_insert((row.ip, row.seen_at));
+            }
+            _ => {}
+        }
+    }
 }
 
 lazy_static::lazy_static! {
@@ -276,7 +300,7 @@ pub fn check_target(target: &str) -> Result<(), &'static str> {
 /// the IP that peer registered from, and is new or not reported lately.
 pub fn note_local_addr(id: &str, local_addr: SocketAddr, from: IpAddr) {
     let lan = norm(local_addr.ip());
-    if id.is_empty() || lan.is_unspecified() || lan.is_loopback() {
+    if !report::valid_field(id, 100) || lan.is_unspecified() || lan.is_loopback() {
         return;
     }
     let registered = SEEN.lock().ok().and_then(|s| s.by_id.get(id).copied());
@@ -338,19 +362,19 @@ fn install(snap: Snapshot, etag: String, pulled: bool) {
     }
 }
 
-fn save_cache(body: &str) {
-    let tmp = format!("{SNAPSHOT_FILE}.tmp");
-    let res = std::fs::write(&tmp, body).and_then(|_| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, SNAPSHOT_FILE)
-    });
-    if let Err(err) = res {
-        log::warn!("Policy: could not save {SNAPSHOT_FILE}: {err}");
+fn save_cache(dir: &Path, body: &[u8]) -> io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("policy_snapshot.json.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
+    let mut tmp = builder.tempfile_in(dir)?;
+    tmp.write_all(body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(SNAPSHOT_FILE)).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Start the console link if it is configured. Call from inside the runtime.
@@ -393,6 +417,16 @@ async fn run(url: String, secret: String, every: Duration) {
             return;
         }
     };
+    // A slow or rejected report must not delay refreshing access policies.
+    let reporter = client.clone();
+    let endpoint = format!("{url}/api/server/local-addrs");
+    let report_secret = secret.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            flush_addresses(&reporter, &endpoint, &report_secret).await;
+        }
+    });
     let mut failing = false;
     loop {
         match pull(&client, &url, &secret).await {
@@ -409,7 +443,6 @@ async fn run(url: String, secret: String, every: Duration) {
                 failing = true;
             }
         }
-        report(&client, &url, &secret).await;
         prune_seen();
         tokio::time::sleep(every).await;
     }
@@ -423,7 +456,7 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
     }
-    let res = req.send().await.map_err(|e| e.without_url().to_string())?;
+    let mut res = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = res.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         if let Ok(mut state) = STATE.write() {
@@ -440,9 +473,18 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body = res.text().await.map_err(|e| e.without_url().to_string())?;
-    let snap: Snapshot = serde_json::from_str(&body).map_err(|e| format!("bad policy: {e}"))?;
-    save_cache(&body);
+    // Enforce the limit on the decoded body, including gzip and chunked HTTP.
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
+            return Err("policy response exceeds 16 MiB".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let snap: Snapshot = serde_json::from_slice(&body).map_err(|e| format!("bad policy: {e}"))?;
+    if let Err(err) = save_cache(Path::new("."), &body) {
+        log::warn!("Policy: could not save {SNAPSHOT_FILE}: {err}");
+    }
     install(snap, etag, true);
     Ok(())
 }
@@ -450,55 +492,69 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
 #[derive(Serialize)]
 struct AddrReport {
     id: String,
-    ip: String,
+    ip: IpAddr,
     seen_at: u64,
 }
 
-async fn report(client: &reqwest::Client, url: &str, secret: &str) {
-    let batch: Vec<(String, IpAddr, u64)> = match REPORTS.lock() {
-        Ok(mut r) => r
-            .pending
-            .drain()
-            .map(|(id, (ip, at))| (id, ip, at))
-            .collect(),
+async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str) {
+    let batch: Vec<_> = match REPORTS.lock() {
+        Ok(mut r) => {
+            r.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
+            r.pending
+                .drain()
+                .map(|(id, (ip, seen_at))| AddrReport { id, ip, seen_at })
+                .collect()
+        }
         Err(_) => return,
     };
     if batch.is_empty() {
         return;
     }
-    let addrs: Vec<AddrReport> = batch
-        .iter()
-        .map(|(id, ip, at)| AddrReport {
-            id: id.clone(),
-            ip: ip.to_string(),
-            seen_at: *at,
-        })
-        .collect();
-    let ok = client
-        .post(format!("{url}/api/server/local-addrs"))
-        .bearer_auth(secret)
-        .json(&serde_json::json!({ "addrs": addrs }))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    let Ok(mut reports) = REPORTS.lock() else { return };
-    for (id, ip, at) in batch {
-        if ok {
-            reports.sent.insert(id, (ip, Instant::now()));
-        } else if reports.pending.len() < MAX_PENDING_REPORTS {
-            // Keep it for the next round unless a newer address arrived.
-            reports.pending.entry(id).or_insert((ip, at));
-        }
+    let results = report::send(client, endpoint, secret, "addrs", &batch).await;
+    if results.contains(&Outcome::Retry) {
+        log::debug!("Console link: LAN address reports pending, retrying next round");
     }
-    if !ok {
-        log::debug!("Console link: LAN address report failed, retrying next round");
+    let Ok(mut reports) = REPORTS.lock() else { return };
+    for (row, result) in batch.into_iter().zip(results) {
+        reports.finish(row, result);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_replacement_is_private_and_keeps_the_expected_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        save_cache(dir.path(), b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn retry_preserves_newer_lan_reports_and_sent_cache_is_bounded() {
+        let mut reports = Reports::default();
+        let ip = "192.168.77.20".parse().unwrap();
+        let row = |id: String| AddrReport { id, ip, seen_at: 1 };
+        reports.pending.insert("device".into(), (ip, 2));
+        reports.finish(row("device".into()), Outcome::Retry);
+        reports.finish(row("bad".into()), Outcome::Rejected);
+        assert_eq!(reports.pending.len(), 1);
+        assert_eq!(reports.pending["device"], (ip, 2));
+        for n in 0..=MAX_SENT_REPORTS {
+            reports.finish(row(n.to_string()), Outcome::Sent);
+        }
+        assert_eq!(reports.sent.len(), MAX_SENT_REPORTS);
+    }
 
     fn sign(secret: &str, signed: &str) -> String {
         let mut state = hmacsha256::State::init(secret.as_bytes());

@@ -14,6 +14,7 @@
 //! waits on HTTP. Nothing here runs unless both `IDESK_CONSOLE_URL` and
 //! `IDESK_SERVER_SECRET` are set.
 
+use crate::common::report::{self, Outcome};
 use hbb_common::{log, tokio};
 use serde_derive::Serialize;
 use std::{
@@ -28,8 +29,6 @@ use std::{
 const EVERY: Duration = Duration::from_secs(5);
 /// Reports kept while the console is unreachable. The oldest go first.
 const MAX_PENDING: usize = 5000;
-/// Most reports in one request; the console accepts up to 500.
-const BATCH: usize = 500;
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -89,6 +88,10 @@ pub fn opened(
     } else {
         return None;
     };
+    // Skip only the report. The already paired streams can still relay.
+    if !valid_report(uuid, controller.0, controller.1) {
+        return None;
+    }
     let session = Session {
         uuid: uuid.to_owned(),
         id: controller.0.to_owned(),
@@ -102,6 +105,10 @@ pub fn opened(
     };
     queue(session.clone());
     Some(session)
+}
+
+fn valid_report(uuid: &str, id: &str, conn_type: i32) -> bool {
+    report::valid_field(uuid, 64) && report::valid_field(id, 100) && u8::try_from(conn_type).is_ok()
 }
 
 pub fn closed(mut session: Session, bytes: usize) {
@@ -130,49 +137,41 @@ async fn run(url: String, secret: String) {
             return;
         }
     };
+    let endpoint = format!("{url}/api/server/relay-sessions");
     let mut failing = false;
     loop {
         tokio::time::sleep(EVERY).await;
-        loop {
-            let batch: Vec<Session> = match PENDING.lock() {
-                Ok(mut p) => {
-                    let n = p.len().min(BATCH);
-                    p.drain(..n).collect()
-                }
-                Err(_) => break,
-            };
-            if batch.is_empty() {
-                break;
+        let batch = match PENDING.lock() {
+            Ok(mut p) => std::mem::take(&mut *p),
+            Err(_) => continue,
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let results = report::send(&client, &endpoint, &secret, "sessions", &batch).await;
+        let mut kept: Vec<_> = batch
+            .into_iter()
+            .zip(results)
+            .filter_map(|(row, result)| (result == Outcome::Retry).then_some(row))
+            .collect();
+        if kept.is_empty() {
+            if failing {
+                log::info!("Console link: relay session report backlog cleared");
             }
-            let ok = client
-                .post(format!("{url}/api/server/relay-sessions"))
-                .bearer_auth(&secret)
-                .json(&serde_json::json!({ "sessions": batch }))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if ok {
-                if failing {
-                    log::info!("Console link: relay session reports going through again");
-                }
-                failing = false;
-                continue;
+            failing = false;
+            continue;
+        }
+        if !failing {
+            log::warn!("Console link: relay session reports pending, retrying");
+        }
+        failing = true;
+        // Retry in order ahead of newer reports, keeping the existing cap.
+        if let Ok(mut p) = PENDING.lock() {
+            kept.append(&mut p);
+            if kept.len() > MAX_PENDING {
+                kept.drain(..kept.len() - MAX_PENDING);
             }
-            if !failing {
-                log::warn!("Console link: relay session report failed, retrying");
-            }
-            failing = true;
-            // Back in front, in order, for the next round.
-            if let Ok(mut p) = PENDING.lock() {
-                let mut kept = batch;
-                kept.append(&mut p);
-                if kept.len() > MAX_PENDING {
-                    kept.drain(..kept.len() - MAX_PENDING);
-                }
-                *p = kept;
-            }
-            break;
+            *p = kept;
         }
     }
 }
@@ -180,6 +179,17 @@ async fn run(url: String, secret: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_obey_console_limits() {
+        assert!(valid_report(&"u".repeat(64), &"d".repeat(100), 255));
+        assert!(!valid_report(&"u".repeat(65), "device", 0));
+        assert!(!valid_report("uuid", &"d".repeat(101), 0));
+        assert!(!valid_report("uuid", " ", 0));
+        assert!(!valid_report("", "device", 0));
+        assert!(!valid_report("uuid", "device", -1));
+        assert!(!valid_report("uuid", "device", 256));
+    }
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
