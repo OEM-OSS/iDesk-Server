@@ -290,7 +290,7 @@ pub fn check_key_override(explicit: Option<&str>) -> Result<()> {
 pub fn init_args(args: &str, name: &str, about: &str) -> Result<()> {
     let matches = App::new(name)
         .version(crate::version::VERSION)
-        .author("iDesk <https://github.com/OEM-OSS/iDesk-Server>")
+        .author("iDesk")
         .about(about)
         .args_from_usage(args)
         .get_matches();

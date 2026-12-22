@@ -3,10 +3,9 @@
 # iDesk Server
 
 iDesk Server handles device registration, connection setup and relaying for
-[iDesk](https://github.com/OEM-OSS/iDesk). It can run on its own or inside
-[iDesk Web](https://github.com/OEM-OSS/iDesk-Web), which adds the console,
-API, address books, access policies, audit logs and browser client. The
-all-in-one image (`oemoss/idesk`) includes the server by default.
+iDesk. It can run on its own or inside iDesk Web, which adds the console,
+API, address books, access policies, audit logs and browser client.
+The all-in-one image (`oemoss/idesk`) includes the server by default.
 
 | Program | Role | Legacy path in the server image |
 |---|---|---|
@@ -302,9 +301,8 @@ the workspace, cross-compiles the `idesk-server` Cargo package and builds the
 or publication. This option defaults to `false`. A normal manual run pushes
 the image even when rolling tags are disabled.
 
-A published [GitHub release](https://github.com/OEM-OSS/iDesk-Server/releases)
-also triggers uploads of the Linux binaries and `idesk-server-<tag>-src.tar.gz`.
-The repository includes `libs/hbb_common` directly.
+Publishing a release also uploads the Linux binaries and the corresponding
+source archive, `idesk-server-<tag>-src.tar.gz`, including `libs/hbb_common`.
 
 ## Licence
 
@@ -312,6 +310,5 @@ AGPL-3.0-only, inherited from rustdesk-server. See [LICENSE](LICENSE) and
 [NOTICE](NOTICE).
 
 RustDesk is a trademark of its owners. This project is not affiliated with,
-endorsed by, or supported by the RustDesk project. Do not report problems with
-these builds to them — [open an issue
-here](https://github.com/OEM-OSS/iDesk-Server/issues).
+endorsed by, or supported by the RustDesk project. Report problems with
+these builds to the iDesk Server maintainers.

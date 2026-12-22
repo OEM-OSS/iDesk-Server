@@ -39,7 +39,7 @@ fn main() -> ResultType<()> {
     );
     let matches = App::new("idesk-hbbr")
         .version(version::VERSION)
-        .author("iDesk <https://github.com/OEM-OSS/iDesk-Server>")
+        .author("iDesk")
         .about("iDesk Server — relay service for iDesk and RustDesk clients")
         .args_from_usage(&args)
         .get_matches();

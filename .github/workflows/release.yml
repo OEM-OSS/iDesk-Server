@@ -198,13 +198,17 @@ jobs:
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
+        env:
+          BUILDX_GIT_LABELS: "false"
+          BUILDX_GIT_INFO: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          provenance: false
           push: ${{ github.event_name == 'release' || !inputs.validate_only }}
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.title=iDesk Server
             org.opencontainers.image.description=ID/rendezvous and relay servers for iDesk clients, with encrypted signalling.
             org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.source=https://github.com/OEM-OSS/iDesk-Server

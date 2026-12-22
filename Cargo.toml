@@ -5,7 +5,6 @@ version = "1.5.1"
 authors = ["iDesk contributors"]
 license = "AGPL-3.0-only"
 description = "iDesk ID and relay services for iDesk and compatible RustDesk clients."
-repository = "https://github.com/OEM-OSS/iDesk-Server"
 edition = "2021"
 build = "build.rs"
 default-run = "idesk-hbbs"

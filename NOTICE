@@ -13,9 +13,8 @@ This program is distributed under the GNU Affero General Public License,
 version 3. See LICENSE for the full licence and CHANGES.md for the dated
 statements of modifications.
 
-The corresponding source repository for iDesk Server is
-
-    https://github.com/OEM-OSS/iDesk-Server
+The corresponding source archive for a published iDesk Server release
+is named idesk-server-<tag>-src.tar.gz and accompanies the Linux binaries.
 
 Files added by CortenDesk Server, such as src/policy.rs,
 src/stream_connection.rs, tests/access_policy.rs, tests/relay_websocket.rs,
