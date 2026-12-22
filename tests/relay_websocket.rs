@@ -27,6 +27,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 const PORT: i32 = 31236;
 const PORT_RACE: i32 = 31276;
 const PORT_LIMITS: i32 = 31296;
+const PORT_PROXY: i32 = 31346;
 const KEY: &str = "relay-test-key";
 
 struct Hbbr(Child);
@@ -43,11 +44,16 @@ async fn spawn_hbbr(dir: &std::path::Path) -> Hbbr {
 }
 
 async fn spawn_hbbr_on(dir: &std::path::Path, port: i32) -> Hbbr {
+    spawn_with_proxies(dir, port, "").await
+}
+
+async fn spawn_with_proxies(dir: &std::path::Path, port: i32, proxies: &str) -> Hbbr {
     let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", KEY])
         .env_remove("KEY")
         .env_remove("PORT")
+        .env("TRUSTED_PROXIES", proxies)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -59,6 +65,39 @@ async fn spawn_hbbr_on(dir: &std::path::Path, port: i32) -> Hbbr {
         sleep(Duration::from_millis(100)).await;
     }
     panic!("hbbr never listened on {}", port + 2);
+}
+
+#[tokio::test]
+async fn relay_rechecks_the_first_proxied_client_and_skips_non_data_frames() {
+    use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _hbbr = spawn_with_proxies(dir.path(), PORT_PROXY, "127.0.0.1/32").await;
+    let mut request = format!("ws://127.0.0.1:{}", PORT_PROXY + 2)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "x-forwarded-for",
+        "::ffff:192.0.2.9".parse().unwrap(),
+    );
+    let (mut a, _) = connect_async(request).await.unwrap();
+    // The first receive, like all subsequent receives, must wait for data.
+    a.send(Message::Ping(Bytes::new())).await.unwrap();
+    a.send(Message::Text("ignored".into())).await.unwrap();
+    a.send(Message::Binary(request_relay("proxy", KEY).into())).await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let mut b = ws_join_on(PORT_PROXY, "proxy", KEY).await;
+    b.send(Message::Binary(Bytes::from_static(b"data"))).await.unwrap();
+    assert_eq!(ws_recv(&mut a).await.as_deref(), Some(&b"data"[..]));
+
+    let mut admin = TcpStream::connect(("127.0.0.1", PORT_PROXY as u16)).await.unwrap();
+    admin.write_all(b"Ba 192.0.2.9").await.unwrap();
+    admin.read_to_end(&mut Vec::new()).await.unwrap();
+    // The second leg still has its own, unblocked address. A timeout here
+    // must fail the test instead of being mistaken for a closed connection.
+    let closed = timeout(Duration::from_secs(8), b.next()).await.unwrap();
+    assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
 }
 
 fn request_relay(uuid: &str, key: &str) -> Vec<u8> {

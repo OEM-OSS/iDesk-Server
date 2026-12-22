@@ -1,15 +1,22 @@
 [Unit]
 Description=iDesk Relay Server
+Requires=idesk-hbbs.service
 After=idesk-hbbs.service
 
 [Service]
 Type=simple
+User=idesk-server
+Group=idesk-server
+UMask=0077
+NoNewPrivileges=yes
 # Do not initialise a second identity beside an unmigrated installation.
-ExecStartPre=/usr/bin/test -s id_ed25519
+ExecStartPre=/bin/sh -c 'test -s id_ed25519 && test -s id_ed25519.pub || { echo "Missing iDesk key pair. Check idesk-hbbs.service and the data directory." >&2; exit 1; }'
 LimitNOFILE=1000000
 ExecStart=/usr/bin/idesk-hbbr -k _
 StateDirectory=idesk-server
+StateDirectoryMode=0700
 LogsDirectory=idesk-server
+LogsDirectoryMode=0750
 WorkingDirectory=/var/lib/idesk-server/
 Restart=always
 StandardOutput=append:/var/log/idesk-server/hbbr.log

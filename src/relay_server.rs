@@ -15,14 +15,13 @@ use hbb_common::{
     log,
     protobuf::Message as _,
     rendezvous_proto::*,
-    sleep,
     tcp::FramedStream,
     timeout,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{Mutex, RwLock},
+        sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
         time::{interval, Duration},
     },
     ResultType,
@@ -37,24 +36,81 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicUsize, Ordering},
     sync::Arc,
+    time::Instant,
 };
 
 type Usage = (usize, usize, usize, usize);
 
 /// The first side of a pair, held until the other arrives. Its request is
 /// kept too: only the controller's names the device and the connection type,
-/// and either side may come first (issue #130). `token` tells this waiter
-/// from a later one with the same uuid, so its expiry removes only itself.
+/// and either side may come first (issue #130).
 struct Waiting {
-    token: Arc<()>,
+    since: Instant,
     stream: Box<dyn StreamTrait>,
     id: String,
     conn_type: i32,
     addr: SocketAddr,
 }
 
+// Match an existing waiter even at capacity. Only new waiters consume
+// quota, using the verified WebSocket client address behind a proxy.
+const MAX_HANDSHAKES: usize = 1024;
+const MAX_WAITING: usize = 4096;
+const MAX_WAITING_PER_IP: usize = 128;
+const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Waiters {
+    by_uuid: HashMap<String, Waiting>,
+    by_ip: HashMap<IpAddr, usize>,
+}
+
+impl Waiters {
+    fn insert(&mut self, uuid: String, waiting: Waiting) -> bool {
+        let ip = crate::common::norm_ip(waiting.addr.ip());
+        if self.by_uuid.len() >= MAX_WAITING
+            || self.by_ip.get(&ip).copied().unwrap_or_default() >= MAX_WAITING_PER_IP
+            || self.by_uuid.contains_key(&uuid)
+        {
+            return false;
+        }
+        *self.by_ip.entry(ip).or_default() += 1;
+        self.by_uuid.insert(uuid, waiting);
+        true
+    }
+
+    fn release(by_ip: &mut HashMap<IpAddr, usize>, waiting: &Waiting) {
+        let ip = crate::common::norm_ip(waiting.addr.ip());
+        if let Some(count) = by_ip.get_mut(&ip) {
+            *count -= 1;
+            if *count == 0 {
+                by_ip.remove(&ip);
+            }
+        }
+    }
+
+    fn take(&mut self, uuid: &str, now: Instant) -> Option<Waiting> {
+        let waiting = self.by_uuid.remove(uuid)?;
+        Self::release(&mut self.by_ip, &waiting);
+        (now.duration_since(waiting.since) < PAIR_TIMEOUT).then_some(waiting)
+    }
+
+    // One sweep instead of a sleeping task retaining each old request.
+    fn expire(&mut self, now: Instant) {
+        let by_ip = &mut self.by_ip;
+        self.by_uuid.retain(|_, waiting| {
+            let keep = now.duration_since(waiting.since) < PAIR_TIMEOUT;
+            if !keep {
+                Self::release(by_ip, waiting);
+            }
+            keep
+        });
+    }
+}
+
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Waiting>> = Default::default();
+    static ref PEERS: Mutex<Waiters> = Default::default();
+    static ref HANDSHAKES: Arc<Semaphore> = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -76,19 +132,33 @@ const RELAY_WRITE_TIMEOUT_MS: u64 = if cfg!(test) { 300 } else { 30_000 };
 const MAX_BEFORE_PAIRING: usize = 64 * 1024;
 const BLOCKLIST_FILE: &str = "blocklist.txt";
 
+fn list_key(value: &str) -> String {
+    match value.parse::<IpAddr>() {
+        Ok(ip) => crate::common::norm_ip(ip).to_string(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+async fn listed(list: &RwLock<HashSet<String>>, ips: &[String; 2]) -> bool {
+    let list = list.read().await;
+    ips.iter().any(|ip| list.contains(ip))
+}
+
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start_with_bind(
     bind_addr: Option<IpAddr>,
     port: &str,
     key: &str,
 ) -> ResultType<()> {
+    let port: u16 = port.parse()?;
+    crate::common::validate_port(i32::from(port), 1)?;
     let key = get_server_sk(key)?;
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
             for x in contents.split('\n') {
                 if let Some(ip) = x.trim().split(' ').next() {
-                    BLACKLIST.write().await.insert(ip.to_owned());
+                    BLACKLIST.write().await.insert(list_key(ip));
                 }
             }
         }
@@ -103,7 +173,7 @@ pub async fn start_with_bind(
         if file.read_to_string(&mut contents).is_ok() {
             for x in contents.split('\n') {
                 if let Some(ip) = x.trim().split(' ').next() {
-                    BLOCKLIST.write().await.insert(ip.to_owned());
+                    BLOCKLIST.write().await.insert(list_key(ip));
                 }
             }
         }
@@ -113,7 +183,6 @@ pub async fn start_with_bind(
         BLOCKLIST_FILE,
         BLOCKLIST.read().await.len()
     );
-    let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
     log::info!("Listening on websocket :{}", port2);
@@ -217,7 +286,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         Some("blacklist-add" | "ba") => {
             if let Some(ip) = fds.next() {
                 for ip in ip.split('|') {
-                    BLACKLIST.write().await.insert(ip.to_owned());
+                    BLACKLIST.write().await.insert(list_key(ip));
                 }
             }
         }
@@ -227,14 +296,14 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                     BLACKLIST.write().await.clear();
                 } else {
                     for ip in ip.split('|') {
-                        BLACKLIST.write().await.remove(ip);
+                        BLACKLIST.write().await.remove(&list_key(ip));
                     }
                 }
             }
         }
         Some("blacklist" | "b") => {
             if let Some(ip) = fds.next() {
-                res = format!("{}\n", BLACKLIST.read().await.get(ip).is_some());
+                res = format!("{}\n", BLACKLIST.read().await.contains(&list_key(ip)));
             } else {
                 for ip in BLACKLIST.read().await.clone().into_iter() {
                     let _ = writeln!(res, "{ip}");
@@ -244,7 +313,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
         Some("blocklist-add" | "Ba") => {
             if let Some(ip) = fds.next() {
                 for ip in ip.split('|') {
-                    BLOCKLIST.write().await.insert(ip.to_owned());
+                    BLOCKLIST.write().await.insert(list_key(ip));
                 }
             }
         }
@@ -254,14 +323,14 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                     BLOCKLIST.write().await.clear();
                 } else {
                     for ip in ip.split('|') {
-                        BLOCKLIST.write().await.remove(ip);
+                        BLOCKLIST.write().await.remove(&list_key(ip));
                     }
                 }
             }
         }
         Some("blocklist" | "B") => {
             if let Some(ip) = fds.next() {
-                res = format!("{}\n", BLOCKLIST.read().await.get(ip).is_some());
+                res = format!("{}\n", BLOCKLIST.read().await.contains(&list_key(ip)));
             } else {
                 for ip in BLOCKLIST.read().await.clone().into_iter() {
                     let _ = writeln!(res, "{ip}");
@@ -373,8 +442,10 @@ async fn io_loop(
 ) {
     check_params();
     let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
+    let mut cleanup = interval(Duration::from_secs(1));
     loop {
         tokio::select! {
+            _ = cleanup.tick() => PEERS.lock().await.expire(Instant::now()),
             res = listener.accept() => {
                 match res {
                     Ok((stream, addr))  => {
@@ -422,7 +493,7 @@ async fn handle_connection(
     key: &str,
     ws: bool,
 ) {
-    let ip = hbb_common::try_into_v4(addr).ip();
+    let ip = crate::common::norm_ip(addr.ip());
     if !ws && ip.is_loopback() {
         let limiter = limiter.clone();
         tokio::spawn(async move {
@@ -442,10 +513,11 @@ async fn handle_connection(
         log::info!("{} blocked", ip);
         return;
     }
+    let Ok(permit) = HANDSHAKES.clone().try_acquire_owned() else { return };
     let key = key.to_owned();
     let limiter = limiter.clone();
     tokio::spawn(async move {
-        allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
+        allow_err!(make_pair(stream, addr, &key, limiter, ws, permit).await);
     });
 }
 
@@ -455,6 +527,7 @@ async fn make_pair(
     key: &str,
     limiter: Limiter,
     ws: bool,
+    permit: OwnedSemaphorePermit,
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -470,107 +543,101 @@ async fn make_pair(
             log::info!("{} blocked", addr.ip());
             return Ok(());
         }
-        make_pair_(ws_stream, addr, key, limiter).await;
+        make_pair_(ws_stream, addr, key, limiter, permit).await;
     } else {
         let mut stream = FramedStream::from(stream, addr);
         stream.codec_mut().set_max_packet_length(MAX_BEFORE_PAIRING);
-        make_pair_(stream, addr, key, limiter).await;
+        make_pair_(stream, addr, key, limiter, permit).await;
     }
     Ok(())
 }
 
-async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
-    let mut stream = stream;
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
-        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-            if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
-                if !key.is_empty() && rf.licence_key != key {
-                    log::warn!("Relay authentication failed from {} - invalid key", addr);
-                    return;
-                }
-                if !rf.uuid.is_empty() {
-                    // Look up and insert under one lock: two legs arriving
-                    // together must find each other.
-                    let mut peers = PEERS.lock().await;
-                    if let Some(mut waiting) = peers.remove(&rf.uuid) {
-                        drop(peers);
-                        log::info!("Relay request from {} got paired", addr);
-                        let report = crate::relay_report::opened(
-                            &rf.uuid,
-                            (&rf.id, rf.conn_type.value(), addr),
-                            (&waiting.id, waiting.conn_type, waiting.addr),
-                        );
-                        let peer = &mut waiting.stream;
-                        stream.paired();
-                        peer.paired();
-                        let id = format!("{}:{}", addr.ip(), addr.port());
-                        USAGE.write().await.insert(id.clone(), Default::default());
-                        if !stream.is_ws() && !peer.is_ws() {
-                            peer.set_raw();
-                            stream.set_raw();
-                            log::info!("Both are raw");
-                        }
-                        let mut carried = 0;
-                        if let Err(err) =
-                            relay(addr, &mut stream, peer, limiter, id.clone(), &mut carried).await
-                        {
-                            log::info!("Relay of {} closed: {}", addr, err);
-                        } else {
-                            log::info!("Relay of {} closed", addr);
-                        }
-                        USAGE.write().await.remove(&id);
-                        if let Some(report) = report {
-                            crate::relay_report::closed(report, carried);
-                        }
-                    } else {
-                        log::info!("New relay request from {}", addr);
-                        let token = Arc::new(());
-                        peers.insert(
-                            rf.uuid.clone(),
-                            Waiting {
-                                token: token.clone(),
-                                stream: Box::new(stream),
-                                id: rf.id.clone(),
-                                conn_type: rf.conn_type.value(),
-                                addr,
-                            },
-                        );
-                        drop(peers);
-                        sleep(30.).await;
-                        expire_waiting(&mut *PEERS.lock().await, &rf.uuid, &token);
-                    }
-                }
-            }
-        }
+async fn make_pair_(
+    mut stream: impl StreamTrait,
+    addr: SocketAddr,
+    key: &str,
+    limiter: Limiter,
+    permit: OwnedSemaphorePermit,
+) {
+    let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await else { return };
+    let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
+    let Some(rendezvous_message::Union::RequestRelay(rf)) = request.union else { return };
+    if !key.is_empty() && rf.licence_key != key {
+        log::warn!("Relay authentication failed from {} - invalid key", addr);
+        return;
     }
-}
+    if rf.uuid.is_empty() {
+        return;
+    }
+    drop(bytes);
+    let mut peers = PEERS.lock().await;
+    let now = Instant::now();
+    // The lookup and possible insertion must stay under the same lock.
+    let Some(mut waiting) = peers.take(&rf.uuid, now) else {
+        let waiter = Waiting {
+            since: now,
+            stream: Box::new(stream),
+            id: rf.id,
+            conn_type: rf.conn_type.value(),
+            addr,
+        };
+        if peers.insert(rf.uuid, waiter) {
+            log::info!("New relay request from {}", addr);
+        }
+        return;
+    };
+    drop(peers);
+    drop(permit);
 
-/// Remove the waiter for `uuid` only if it is still the one holding `token`.
-fn expire_waiting(peers: &mut HashMap<String, Waiting>, uuid: &str, token: &Arc<()>) {
-    if peers
-        .get(uuid)
-        .map_or(false, |waiting| Arc::ptr_eq(&waiting.token, token))
-    {
-        peers.remove(uuid);
+    // Both addresses are effective client addresses after trusted proxy
+    // handling. Recheck here in case a waiting client was just blocked.
+    let ips = [addr, waiting.addr].map(|a| crate::common::norm_ip(a.ip()).to_string());
+    if listed(&BLOCKLIST, &ips).await {
+        return;
+    }
+    log::info!("Relay request from {} got paired", addr);
+    let report = crate::relay_report::opened(
+        &rf.uuid,
+        (&rf.id, rf.conn_type.value(), addr),
+        (&waiting.id, waiting.conn_type, waiting.addr),
+    );
+    let peer = &mut waiting.stream;
+    stream.paired();
+    peer.paired();
+    let id = format!("{}:{}", ips[0], addr.port());
+    USAGE.write().await.insert(id.clone(), Default::default());
+    if !stream.is_ws() && !peer.is_ws() {
+        peer.set_raw();
+        stream.set_raw();
+        log::info!("Both are raw");
+    }
+    let mut carried = 0;
+    if let Err(err) = relay(&ips, &mut stream, peer, limiter, id.clone(), &mut carried).await {
+        log::info!("Relay of {} closed: {}", addr, err);
+    } else {
+        log::info!("Relay of {} closed", addr);
+    }
+    USAGE.write().await.remove(&id);
+    if let Some(report) = report {
+        crate::relay_report::closed(report, carried);
     }
 }
 
 async fn relay(
-    addr: SocketAddr,
+    ips: &[String; 2],
     stream: &mut impl StreamTrait,
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
     id: String,
     carried: &mut usize,
 ) -> ResultType<()> {
-    let ip = addr.ip().to_string();
     let mut tm = std::time::Instant::now();
     let mut elapsed = 0;
     let mut total = 0;
     let mut total_s = 0;
     let mut highest_s = 0;
     let mut downgrade: bool = false;
-    let mut blacked: bool = false;
+    let mut blacked = listed(&BLACKLIST, ips).await;
     let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
     let limiter = <Limiter>::new(sb);
     let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
@@ -629,11 +696,11 @@ async fn relay(
 
         let n = tm.elapsed().as_millis() as usize;
         if n >= 1_000 {
-            if BLOCKLIST.read().await.get(&ip).is_some() {
-                log::info!("{} blocked", ip);
+            if listed(&BLOCKLIST, ips).await {
+                log::info!("Relay stopped by the blocklist");
                 break;
             }
-            blacked = BLACKLIST.read().await.get(&ip).is_some();
+            blacked = listed(&BLACKLIST, ips).await;
             tm = std::time::Instant::now();
             let speed = total_s / n;
             if speed > highest_s {
@@ -788,21 +855,18 @@ impl tokio::io::AsyncWrite for ReadBudget {
 #[async_trait]
 impl StreamTrait for tokio_tungstenite::WebSocketStream<ReadBudget> {
     async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
-        if let Some(msg) = self.next().await {
+        use tungstenite::Message;
+        while let Some(msg) = self.next().await {
             match msg {
-                Ok(msg) => {
-                    match msg {
-                        tungstenite::Message::Binary(bytes) => {
-                            Some(Ok(bytes[..].into())) // to-do: poor performance
-                        }
-                        _ => Some(Ok(BytesMut::new())),
-                    }
-                }
-                Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
+                Ok(Message::Binary(bytes)) if !bytes.is_empty() => return Some(Ok(bytes[..].into())),
+                Ok(Message::Close(_)) => return None,
+                // Control frames and text are not relay activity. Let the
+                // session timer run even when multiple frames are buffered.
+                Ok(_) => tokio::task::yield_now().await,
+                Err(err) => return Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
             }
-        } else {
-            None
         }
+        None
     }
 
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
@@ -868,7 +932,7 @@ mod tests {
         let res = timeout(
             5_000,
             relay(
-                "192.0.2.1:1".parse().unwrap(),
+                &["192.0.2.1".to_owned(), "192.0.2.2".to_owned()],
                 &mut stream,
                 &mut peer,
                 Limiter::new(f64::INFINITY),
@@ -883,28 +947,69 @@ mod tests {
         assert_eq!(carried, 1);
     }
 
-    fn waiting(token: &Arc<()>) -> Waiting {
+    fn waiting(since: Instant, addr: &str) -> Waiting {
         Waiting {
-            token: token.clone(),
+            since,
             stream: Box::new(TestStream {
                 data: None,
                 stalled: false,
             }),
             id: String::new(),
             conn_type: 0,
-            addr: "192.0.2.1:1".parse().unwrap(),
+            addr: addr.parse().unwrap(),
         }
     }
 
     #[test]
     fn expiry_leaves_a_newer_waiter_alone() {
-        let (old, newer) = (Arc::new(()), Arc::new(()));
-        let mut peers = HashMap::new();
-        peers.insert("uuid".to_owned(), waiting(&newer));
-        expire_waiting(&mut peers, "uuid", &old);
-        assert!(peers.contains_key("uuid"));
-        expire_waiting(&mut peers, "uuid", &newer);
-        assert!(!peers.contains_key("uuid"));
+        let old = Instant::now();
+        let newer = old + Duration::from_secs(2);
+        let mut peers = Waiters::default();
+        assert!(peers.insert("uuid".into(), waiting(old, "192.0.2.1:1")));
+        assert!(peers.take("uuid", newer).is_some());
+        assert!(peers.insert("uuid".into(), waiting(newer, "192.0.2.2:1")));
+        peers.expire(old + PAIR_TIMEOUT);
+        assert!(peers.by_uuid.contains_key("uuid"));
+        peers.expire(newer + PAIR_TIMEOUT);
+        assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
+    }
+
+    #[test]
+    fn mapped_and_plain_waiters_share_quota_but_matches_still_work() {
+        let now = Instant::now();
+        let mut peers = Waiters::default();
+        for n in 0..MAX_WAITING_PER_IP {
+            assert!(peers.insert(n.to_string(), waiting(now, "192.0.2.1:1")));
+        }
+        assert!(!peers.insert("extra".into(), waiting(now, "[::ffff:192.0.2.1]:2")));
+        assert!(peers.insert("independent".into(), waiting(now, "[2001:db8::2]:1")));
+        assert!(peers.take("0", now).is_some());
+        assert!(peers.insert("extra".into(), waiting(now, "[::ffff:192.0.2.1]:2")));
+        assert!(peers.take("extra", now + PAIR_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn waiting_limit_also_applies_across_addresses() {
+        let now = Instant::now();
+        let mut peers = Waiters::default();
+        for n in 0..MAX_WAITING {
+            let addr = format!("[2001:db8::{n:x}]:1");
+            assert!(peers.insert(n.to_string(), waiting(now, &addr)));
+        }
+        assert!(!peers.insert("extra".into(), waiting(now, "192.0.2.1:1")));
+        peers.expire(now + PAIR_TIMEOUT);
+        assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
+    }
+
+    #[tokio::test]
+    async fn either_leg_matches_mapped_list_entries() {
+        let list = RwLock::new(HashSet::from([list_key("::ffff:192.0.2.1")]));
+        let mut ips = ["192.0.2.1".to_owned(), "2001:db8::1".to_owned()];
+        assert!(listed(&list, &ips).await);
+        ips.swap(0, 1);
+        assert!(listed(&list, &ips).await);
+        list.write().await.remove("192.0.2.1");
+        assert!(!listed(&list, &ips).await);
     }
 
     #[hbb_common::tokio::test]

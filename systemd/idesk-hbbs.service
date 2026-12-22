@@ -3,12 +3,20 @@ Description=iDesk Signal Server
 
 [Service]
 Type=simple
-# Do not initialise a second identity beside an unmigrated installation.
-ExecStartPre=/bin/sh -c 'test -s id_ed25519 || { test ! -e /var/lib/rustdesk-server/id_ed25519 && test ! -e db_v2.sqlite3; }'
+User=idesk-server
+Group=idesk-server
+UMask=0077
+NoNewPrivileges=yes
+# Only this read-only check needs to see a root-owned legacy directory.
+ExecStartPre=+/bin/sh -c 'if ! test -s id_ed25519 && { test -e /var/lib/rustdesk-server/id_ed25519 || test -e db_v2.sqlite3 || test -e id_ed25519.pub; }; then echo "Existing iDesk data without its private key. Restore the original identity in /var/lib/idesk-server before starting." >&2; exit 1; fi'
 LimitNOFILE=1000000
 ExecStart=/usr/bin/idesk-hbbs -k _
+# After= on the relay includes this readiness check, even on the first boot.
+ExecStartPost=/usr/bin/timeout 30 /bin/sh -c 'until test -s id_ed25519 && test -s id_ed25519.pub; do sleep 1; done'
 StateDirectory=idesk-server
+StateDirectoryMode=0700
 LogsDirectory=idesk-server
+LogsDirectoryMode=0750
 WorkingDirectory=/var/lib/idesk-server/
 Restart=always
 StandardOutput=append:/var/log/idesk-server/hbbs.log

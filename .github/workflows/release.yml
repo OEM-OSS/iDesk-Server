@@ -41,6 +41,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
+      - name: Check service units and standalone port exposure
+        run: |
+          for service in idesk-hbbs idesk-hbbr; do
+            test -x "target/debug/$service"
+            sed "s|^ExecStart=/usr/bin/|ExecStart=$PWD/target/debug/|" "systemd/$service.service" > "$RUNNER_TEMP/$service.service"
+          done
+          systemd-analyze --man=no verify "$RUNNER_TEMP/idesk-hbbs.service" "$RUNNER_TEMP/idesk-hbbr.service"
+          IDESK_SERVER_TAG=validation docker compose config --format json |
+            jq -e '[.services[].ports[] | .target] | sort == [21115,21116,21116,21117]'
 
   # Attach a clean source tarball (including vendored libs/hbb_common) on GitHub Release.
   source:

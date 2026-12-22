@@ -14,7 +14,7 @@ fn print_help() {
 Available Commands:
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
-    doctor [host:port]                           Check for server connection problems"
+    doctor host[:port]                           Check default TCP ports or one explicit endpoint"
     );
     process::exit(0x0001);
 }
@@ -72,70 +72,93 @@ fn validate_keypair(pk: &str, sk: &str) -> ResultType<()> {
     Ok(())
 }
 
-fn doctor_tcp(address: std::net::IpAddr, port: &str, desc: &str) {
-    let start = std::time::Instant::now();
-    let conn = format!("{address}:{port}");
-    if let Ok(_stream) = TcpStream::connect(conn.as_str()) {
-        let elapsed = std::time::Instant::now().duration_since(start);
-        println!(
-            "TCP Port {} ({}): OK in {} ms",
-            port,
-            desc,
-            elapsed.as_millis()
-        );
-    } else {
-        println!("TCP Port {port} ({desc}): ERROR");
+const DEFAULT_PORTS: &[(u16, &str)] = &[
+    (21115, "NAT test"),
+    (21116, "idesk-hbbs"),
+    (21117, "idesk-hbbr"),
+];
+
+fn doctor_target(input: &str) -> ResultType<(&str, Option<u16>)> {
+    let input = input.trim();
+    if input.parse::<IpAddr>().is_ok() {
+        return Ok((input, None));
     }
+    let (host, port) = if let Some(rest) = input.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            bail!("Expected a closing IPv6 bracket");
+        };
+        host.parse::<std::net::Ipv6Addr>()?;
+        if suffix.is_empty() {
+            return Ok((host, None));
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            bail!("Expected [IPv6]:port");
+        };
+        (host, Some(port))
+    } else {
+        match input.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (input, None),
+        }
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) || host.contains('/') {
+        bail!("Expected a hostname or IP address");
+    }
+    let port = port.map(str::parse::<u16>).transpose()?;
+    if port == Some(0) {
+        bail!("Port must be in 1..=65535");
+    }
+    Ok((host, port))
 }
 
-fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) {
-    println!("\nChecking IP address: {server_ip_address}");
-    println!("Is IPV4: {}", server_ip_address.is_ipv4());
-    println!("Is IPV6: {}", server_ip_address.is_ipv6());
-
-    // reverse dns lookup
-    // TODO: (check) doesn't seem to do reverse lookup on OSX...
-    let reverse = lookup_addr(&server_ip_address).unwrap();
-    if let Some(server_address) = server_address {
-        if reverse == server_address {
-            println!("Reverse DNS lookup: '{reverse}' MATCHES server address");
-        } else {
-            println!(
-                "Reverse DNS lookup: '{reverse}' DOESN'T MATCH server address '{server_address}'"
-            );
+fn doctor_ip(address: IpAddr, host: &str, port: Option<u16>) {
+    println!("\nChecking IP address: {address}");
+    match lookup_addr(&address) {
+        Ok(reverse) if reverse.eq_ignore_ascii_case(host) => println!("Reverse DNS: {reverse} (matches)"),
+        Ok(reverse) => println!("Reverse DNS: {reverse}"),
+        Err(_) => println!("Reverse DNS unavailable"),
+    }
+    let single;
+    let ports = if let Some(port) = port {
+        single = [(port, "requested TCP port")];
+        &single[..]
+    } else {
+        DEFAULT_PORTS
+    };
+    for &(port, desc) in ports {
+        let start = std::time::Instant::now();
+        let target = std::net::SocketAddr::new(address, port);
+        match TcpStream::connect_timeout(&target, std::time::Duration::from_secs(3)) {
+            Ok(_) => println!("TCP {port} ({desc}): OK in {} ms", start.elapsed().as_millis()),
+            Err(err) => println!("TCP {port} ({desc}): {err}"),
         }
     }
-
-    // TODO: ICMP ping?
-
-    // port check TCP (UDP is hard to check)
-    doctor_tcp(server_ip_address, "21114", "API");
-    doctor_tcp(server_ip_address, "21115", "idesk-hbbs extra port for nat test");
-    doctor_tcp(server_ip_address, "21116", "idesk-hbbs");
-    doctor_tcp(server_ip_address, "21117", "idesk-hbbr tcp");
-    doctor_tcp(server_ip_address, "21118", "idesk-hbbs websocket");
-    doctor_tcp(server_ip_address, "21119", "idesk-hbbr websocket");
-
-    // TODO: key check
 }
 
-fn doctor(server_address_unclean: &str) {
-    let server_address3 = server_address_unclean.trim();
-    let server_address2 = server_address3.to_lowercase();
-    let server_address = server_address2.as_str();
-    println!("Checking server:  {server_address}\n");
-    if let Ok(server_ipaddr) = server_address.parse::<IpAddr>() {
-        // user requested an ip address
-        doctor_ip(server_ipaddr, None);
+fn doctor(input: &str) -> ResultType<()> {
+    let (host, port) = doctor_target(input)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        doctor_ip(ip, host, port);
     } else {
-        // the passed string is not an ip address
-        let ips: Vec<std::net::IpAddr> = lookup_host(server_address).unwrap();
-        println!("Found {} IP addresses: ", ips.len());
+        let addresses = lookup_host(host)?;
+        if addresses.is_empty() {
+            bail!("No addresses found for server");
+        }
+        for ip in addresses {
+            doctor_ip(ip, host, port);
+        }
+    }
+    Ok(())
+}
 
-        ips.iter().for_each(|ip| println!(" - {ip}"));
-
-        ips.iter()
-            .for_each(|ip| doctor_ip(*ip, Some(server_address)));
+#[test]
+fn parses_doctor_targets_without_network_access() {
+    assert_eq!(doctor_target("host.test:21116").unwrap(), ("host.test", Some(21116)));
+    assert_eq!(doctor_target("192.0.2.1").unwrap(), ("192.0.2.1", None));
+    assert_eq!(doctor_target("[::1]:80").unwrap(), ("::1", Some(80)));
+    assert_eq!(doctor_target("::1").unwrap(), ("::1", None));
+    for input in ["", ":80", "host:0", "host:65536", "host:", "[::1", "a:b:c", "http://host"] {
+        assert!(doctor_target(input).is_err(), "{input}");
     }
 }
 
@@ -163,7 +186,10 @@ fn main() {
             if args.len() <= 2 {
                 error_then_help("You must supply the server address");
             }
-            doctor(args[2].as_str());
+            if let Err(err) = doctor(&args[2]) {
+                eprintln!("Server check failed: {err}");
+                process::exit(1);
+            }
         }
         _ => print_help(),
     }

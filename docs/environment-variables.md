@@ -24,6 +24,10 @@ in the inherited process environment.
 
 ## `idesk-hbbs` — ID / rendezvous server
 
+The ID port must be 3–65533. With a shared `PORT`, use 3–65532 to leave
+room for the relay and both WebSocket listeners. An explicit relay `-p`
+accepts 1–65533 and takes precedence over the shared setting.
+
 | Variable | CLI flag | Default | Description |
 |---|---|---|---|
 | `KEY` | `-k`, `--key` | `-` | Public key clients must use, a base64 secret key, or `-` / `_` to load or generate a key pair (`id_ed25519`, `id_ed25519.pub`). `-` and `_` have the same behavior, so explicitly passing `-k _` to `idesk-hbbs` is unnecessary. An explicitly empty value disables key validation; see [Keys](#keys-and-encryption). |
@@ -74,11 +78,23 @@ only to `idesk-hbbs`.
 Leaving both URL and secret unset disables the link. Setting only one
 prevents startup. Use one spelling per setting. A higher-priority file
 can override a legacy or a new name in a lower-priority source. Within the
-same source, an empty alias does not mask a non-empty value. Conflicting
+same source, an empty alias does not mask a non-empty value. Empty file
+placeholders for these three settings also leave inherited values intact.
+To disable the link, remove the URL and secret from every source.
+The INI reader treats inline `#` and `;` in values as literal characters.
+Place comments on their own lines. Conflicting
 non-empty aliases for any of the three settings prevent startup. Keep the
 same shared secret on both sides when upgrading.
 
 ## Relay bandwidth / QoS
+
+The relay accepts up to 1024 simultaneous initial handshakes. It keeps
+up to 4096 unpaired requests, with a maximum of 128 per effective client
+IP and a 30-second pairing deadline. These quotas do not count paired
+sessions. Clients behind the same NAT share the IP quota. For WebSocket
+traffic, configure only the actual reverse proxy as trusted so clients
+do not all share its quota. Both addresses are checked against the relay
+lists. WebSocket control and text frames do not extend idle sessions.
 
 These have no CLI flag and can also be changed through the `idesk-hbbr`
 [loopback console](#runtime-console) (`tb`, `sb`, `ls`, `dt`, `t`, …; send `h`

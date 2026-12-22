@@ -7,6 +7,23 @@ use hbb_common::{config::RELAY_PORT, ResultType};
 use relay_server::*;
 mod version;
 
+fn relay_port(explicit: Option<&str>, shared: Option<&str>) -> ResultType<i32> {
+    let port = if let Some(value) = explicit {
+        value.parse::<i32>()?
+    } else if let Some(value) = shared {
+        // PORT names the ID service port, whereas -p is the actual relay port.
+        let base = value.parse::<i32>()?;
+        if !(1..=65532).contains(&base) {
+            hbb_common::bail!("Shared PORT must be in 1..=65532 for the relay");
+        }
+        base + 1
+    } else {
+        RELAY_PORT
+    };
+    common::validate_port(port, 1)?;
+    Ok(port)
+}
+
 fn main() -> ResultType<()> {
     let _logger = Logger::try_with_env_or_str("info")?
         .log_to_stdout()
@@ -31,13 +48,7 @@ fn main() -> ResultType<()> {
         common::set_arg("TRUSTED-PROXIES", proxies);
     }
     common::init_trusted_proxies()?;
-    let mut port = RELAY_PORT;
-    if let Some(v) = common::get_arg_opt("PORT") {
-        let v: i32 = v.parse().unwrap_or_default();
-        if v > 0 {
-            port = v + 1;
-        }
-    }
+    let port = relay_port(matches.value_of("port"), common::get_arg_opt("PORT").as_deref())?;
     let bind = matches
         .value_of("bind")
         .map(str::to_owned)
@@ -47,10 +58,18 @@ fn main() -> ResultType<()> {
         .value_of("key")
         .map(str::to_owned)
         .unwrap_or_else(|| common::get_arg("KEY"));
-    start_with_bind(
-        bind_addr,
-        matches.value_of("port").unwrap_or(&port.to_string()),
-        &key,
-    )?;
+    start_with_bind(bind_addr, &port.to_string(), &key)?;
     Ok(())
+}
+
+#[test]
+fn explicit_and_shared_ports_have_distinct_limits() {
+    assert_eq!(relay_port(None, None).unwrap(), RELAY_PORT);
+    assert_eq!(relay_port(None, Some("65532")).unwrap(), 65533);
+    assert_eq!(relay_port(Some("65533"), Some("invalid")).unwrap(), 65533);
+    for bad in ["0", "-1", "bad", "65534", "2147483647"] {
+        assert!(relay_port(None, Some(bad)).is_err());
+        assert!(relay_port(Some(bad), None).is_err());
+    }
+    assert!(relay_port(None, Some("65533")).is_err());
 }

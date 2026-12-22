@@ -22,6 +22,14 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+/// Both services bind a WebSocket listener two ports above the base port.
+pub fn validate_port(port: i32, minimum: i32) -> Result<()> {
+    if !(minimum..=65533).contains(&port) {
+        hbb_common::bail!("Invalid port: expected {minimum}..=65533 (WebSocket uses port + 2)");
+    }
+    Ok(())
+}
+
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
     let value = value.trim();
     if value.is_empty() {
@@ -184,7 +192,9 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
                 set_arg(name, value);
             }
         }
-        link.extend(layer);
+        // An empty template in a higher-priority file must not silently
+        // disable policy enforcement inherited from the service environment.
+        link.extend(layer.into_iter().filter(|(_, value)| !value.is_empty()));
     }
 
     let url = link
@@ -591,6 +601,22 @@ mod tests {
     use super::*;
     use hbb_common::tokio;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn listener_ports_leave_room_for_the_websocket() {
+        for port in [i32::MIN, 0, 2, 65534, 65535, i32::MAX] {
+            assert!(validate_port(port, 3).is_err());
+        }
+        assert!(validate_port(3, 3).is_ok());
+        assert!(validate_port(1, 1).is_ok());
+        assert!(validate_port(65533, 1).is_ok());
+    }
+
+    #[test]
+    fn ini_preserves_inline_punctuation_in_console_secrets() {
+        let file = Ini::load_from_str("IDESK_SERVER_SECRET=part#two;three\n").unwrap();
+        assert_eq!(file.general_section().get(SERVER_SECRET), Some("part#two;three"));
+    }
 
     #[test]
     fn argument_names_ignore_case_and_separator() {

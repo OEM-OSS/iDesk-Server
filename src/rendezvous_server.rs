@@ -404,6 +404,7 @@ impl RendezvousServer {
         key: &str,
         rmem: usize,
     ) -> ResultType<()> {
+        crate::common::validate_port(port, 3)?;
         init_trusted_proxies()?;
         let (key, sk) = Self::get_server_sk(key)?;
         let nat_port = port - 1;
@@ -808,7 +809,10 @@ impl RendezvousServer {
         connection: Option<&Connection>,
     ) -> register_pk_response::Result {
         let id = rk.id;
-        let ip = addr.ip().to_string();
+        // Keep the socket address for replies. A dual-stack UDP socket can
+        // receive the same IPv4 client as TCP under an IPv4-mapped address.
+        let client_ip = norm_ip(addr.ip());
+        let ip = client_ip.to_string();
         if !self.check_ip_blocker(&ip, &id).await {
             return TOO_FREQUENT;
         }
@@ -818,8 +822,9 @@ impl RendezvousServer {
             if peer.uuid.is_empty() {
                 (true, false)
             } else {
+                let ip_changed = !same_registered_ip(&peer.info.ip, client_ip);
                 if peer.uuid == rk.uuid {
-                    if peer.info.ip != ip && peer.pk != rk.pk {
+                    if ip_changed && peer.pk != rk.pk {
                         log::warn!(
                             "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
                             id,
@@ -837,7 +842,6 @@ impl RendezvousServer {
                     drop(peer);
                     return UUID_MISMATCH;
                 }
-                let ip_changed = peer.info.ip != ip;
                 (
                     peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
                     ip_changed,
@@ -1072,11 +1076,11 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
-            let ip = socket_addr.ip();
+            let ip = norm_ip(socket_addr.ip());
             let ip_change = if old.socket_addr.port() != 0 {
-                ip != old.socket_addr.ip()
+                ip != norm_ip(old.socket_addr.ip())
             } else {
-                ip.to_string() != old.info.ip
+                !same_registered_ip(&old.info.ip, ip)
             } && !ip.is_loopback();
             let request_pk = old.pk.is_empty() || ip_change;
             if !request_pk {
@@ -2499,6 +2503,11 @@ async fn udp_send(
     }
 }
 
+/// Older peer databases can store either form of the same IPv4 address.
+fn same_registered_ip(stored: &str, client: IpAddr) -> bool {
+    stored.parse::<IpAddr>().ok().map(norm_ip) == Some(norm_ip(client))
+}
+
 /// Whether a datagram's source can be answered: a port, and a unicast address.
 /// Nothing is sent to port 0, broadcast, multicast or the unspecified address.
 fn is_unicast_source(addr: SocketAddr) -> bool {
@@ -2839,6 +2848,17 @@ mod key_exchange_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_and_plain_ips_match_existing_registrations() {
+        let plain = "192.0.2.3".parse().unwrap();
+        let mapped = "::ffff:192.0.2.3".parse().unwrap();
+        assert!(same_registered_ip("192.0.2.3", mapped));
+        assert!(same_registered_ip("::ffff:c000:203", plain));
+        assert!(!same_registered_ip("192.0.2.4", mapped));
+        assert!(!same_registered_ip("2001:db8::1", plain));
+        assert!(!same_registered_ip("", plain));
+    }
 
     #[test]
     fn relay_uuid_validation() {

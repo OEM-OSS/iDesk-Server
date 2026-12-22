@@ -47,6 +47,7 @@ const PORT_LAN: i32 = 31206;
 const PORT_LAN_WS: i32 = 31216;
 const PORT_WS_PROXY: i32 = 31226;
 const PORT_CONFIG: i32 = 31336;
+const PORT_EMPTY_CONFIG: i32 = 31356;
 
 const SECRET: &str = "test-link-secret";
 
@@ -441,6 +442,19 @@ fn conflicting_or_incomplete_console_settings_stop_startup_without_logging_value
             assert!(!log.contains(SECRET) && !log.contains("different-value"));
         }
     }
+}
+
+#[tokio::test]
+async fn empty_console_placeholders_do_not_disable_an_inherited_policy() {
+    let (url, _console) = start_console(serde_json::json!({ "mode": "approved" }));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".env"),
+        "CORTENDESK_CONSOLE_URL=\nIDESK_SERVER_SECRET=\n",
+    )
+    .unwrap();
+    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_EMPTY_CONFIG, Some(&url));
+    wait_policy(PORT_EMPTY_CONFIG, "mode=approved").await;
 }
 
 /// No console link: hbbs behaves exactly as before, and anyone may connect.

@@ -5,6 +5,9 @@
 # The release workflow packages the same three iDesk binaries for both targets.
 FROM alpine:3.20
 
+# The console link uses native roots. Alpine normally ships the CA bundle.
+RUN test -s /etc/ssl/certs/ca-certificates.crt || apk add --no-cache ca-certificates
+
 ARG TARGETARCH
 
 COPY bin/${TARGETARCH}/idesk-hbbs bin/${TARGETARCH}/idesk-hbbr bin/${TARGETARCH}/idesk-utils /usr/bin/

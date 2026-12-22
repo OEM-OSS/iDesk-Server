@@ -112,6 +112,20 @@ WebSocket mode. Then put them behind a reverse proxy that sets
 limits and the device policy. See
 [WebSocket desktop clients](#websocket-desktop-clients).
 
+Use `idesk-utils doctor host` to check the three standard TCP ports.
+Use `idesk-utils doctor host:port` or `idesk-utils doctor [IPv6]:port`
+for a single endpoint. A missing reverse DNS record is informational.
+
+### Standalone systemd service account
+
+Install `systemd/idesk-server.conf` in `/etc/sysusers.d/` and run
+`systemd-sysusers /etc/sysusers.d/idesk-server.conf` before enabling the
+units. Both daemons run as `idesk-server`. Check that this account can read
+the original key and write its data, external database and log directories.
+Keep the private key at mode 0600. On upgrades, follow the migration steps
+below before starting either service. The relay requires the ID server and
+waits for its key pair at first start.
+
 ### Upgrading an existing server
 
 **Keep the server identity and peer database together.** A new empty working
