@@ -206,6 +206,9 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 const MAX_RELAY_UUID_LEN: usize = 128;
+// Native clients send a binary device identifier or a legacy machine ID.
+// Unlike the relay uuid, its contents are opaque.
+const MAX_DEVICE_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control
 // bytes out of it (#21). RustDesk clients refuse the same set on their side.
@@ -775,7 +778,9 @@ impl RendezvousServer {
         addr: SocketAddr,
         connection: Option<&Connection>,
     ) -> register_pk_response::Result {
-        if rk.uuid.is_empty() || rk.pk.is_empty() {
+        if !(1..=MAX_DEVICE_UUID_LEN).contains(&rk.uuid.len())
+            || rk.pk.len() != sign::PUBLICKEYBYTES
+        {
             return register_pk_response::Result::INVALID_ID_FORMAT;
         }
         if rk.id.len() < 6 || rk.id.len() > MAX_PEER_ID_LEN {
@@ -878,7 +883,6 @@ impl RendezvousServer {
                 );
             }
         }
-        policy::note_registration(&id, addr.ip());
         if changed {
             let result = self
                 .pm
@@ -906,6 +910,7 @@ impl RendezvousServer {
             peer.socket_addr = addr;
             peer.last_reg_time = Instant::now();
         }
+        policy::note_registration(&id, addr.ip());
         register_pk_response::Result::OK
     }
 
@@ -1079,23 +1084,15 @@ impl RendezvousServer {
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
             let ip = norm_ip(socket_addr.ip());
-            let ip_change = if old.socket_addr.port() != 0 {
-                ip != norm_ip(old.socket_addr.ip())
-            } else {
-                !same_registered_ip(&old.info.ip, ip)
-            } && !ip.is_loopback();
-            let request_pk = old.pk.is_empty() || ip_change;
+            let ip_change = old.socket_addr.port() != 0 && ip != norm_ip(old.socket_addr.ip());
+            let request_pk = ip_change || !can_refresh_udp(&old);
             if !request_pk {
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
                 policy::note_registration(&id, ip);
             }
             let ip_change = if ip_change && old.reg_pk.0 <= 2 {
-                Some(if old.socket_addr.port() == 0 {
-                    old.info.ip.clone()
-                } else {
-                    old.socket_addr.to_string()
-                })
+                Some(old.socket_addr.to_string())
             } else {
                 None
             };
@@ -2510,6 +2507,12 @@ fn same_registered_ip(stored: &str, client: IpAddr) -> bool {
     stored.parse::<IpAddr>().ok().map(norm_ip) == Some(norm_ip(client))
 }
 
+/// A heartbeat may refresh a live UDP registration. A database lookup or a
+/// stream registration alone never establishes the sender of a UDP packet.
+fn can_refresh_udp(peer: &Peer) -> bool {
+    peer.udp_online() && peer.pk.len() == sign::PUBLICKEYBYTES
+}
+
 /// Whether a datagram's source can be answered: a port, and a unicast address.
 /// Nothing is sent to port 0, broadcast, multicast or the unspecified address.
 fn is_unicast_source(addr: SocketAddr) -> bool {
@@ -2860,6 +2863,21 @@ mod tests {
         assert!(!same_registered_ip("192.0.2.4", mapped));
         assert!(!same_registered_ip("2001:db8::1", plain));
         assert!(!same_registered_ip("", plain));
+    }
+
+    #[test]
+    fn cold_and_expired_udp_entries_require_registration() {
+        let mut peer = Peer::default();
+        peer.info.ip = "192.0.2.3".to_owned();
+        peer.pk = vec![7; sign::PUBLICKEYBYTES].into();
+        peer.last_reg_time = Instant::now();
+        assert!(!can_refresh_udp(&peer));
+        peer.socket_addr = "192.0.2.3:21116".parse().unwrap();
+        assert!(can_refresh_udp(&peer));
+        if let Some(expired) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            peer.last_reg_time = expired;
+            assert!(!can_refresh_udp(&peer));
+        }
     }
 
     #[test]

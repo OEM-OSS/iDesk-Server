@@ -84,11 +84,15 @@ impl Default for Peer {
 }
 
 impl Peer {
+    pub(crate) fn udp_online(&self) -> bool {
+        self.socket_addr.port() != 0 && self.last_reg_time.elapsed().as_secs() < 30
+    }
+
     pub(crate) fn endpoint(&self) -> Option<(SocketAddr, bool)> {
         if let Some(stream) = self.stream.as_ref().filter(|s| s.alive()) {
             return Some((stream.connection.addr, stream.connection.ws));
         }
-        if self.socket_addr.port() != 0 && self.last_reg_time.elapsed().as_secs() < 30 {
+        if self.udp_online() {
             return Some((self.socket_addr, false));
         }
         None

@@ -238,7 +238,7 @@ fn ticket_valid(token: &str, secret: &str, target: &str) -> bool {
         return false;
     }
     let Some((signed, sig)) = token.rsplit_once('.') else { return false };
-    let mut parts = signed.split('.');
+    let mut parts = signed.splitn(3, '.');
     let bound = match parts.next() {
         Some(TICKET_PREFIX) => false,
         Some(BOUND_TICKET_PREFIX) => true,
@@ -250,23 +250,37 @@ fn ticket_valid(token: &str, secret: &str, target: &str) -> bool {
     if expiry < now_secs() {
         return false;
     }
-    if bound && (target.is_empty() || parts.next() != Some(target)) {
+    let Some(rest) = parts.next() else { return false };
+    let subject = if bound {
+        // A device ID may contain dots. Only the last delimiter separates
+        // that ID from the share subject.
+        let Some((device, subject)) = rest.rsplit_once('.') else { return false };
+        if device.is_empty() || device != target {
+            return false;
+        }
+        subject
+    } else {
+        rest
+    };
+    if subject.is_empty() || subject.contains('.') {
         return false;
     }
+    let Some(tag) = ticket_tag(sig) else { return false };
     let mut state = hmacsha256::State::init(secret.as_bytes());
     state.update(signed.as_bytes());
     // Tag comparison is constant time.
-    hmacsha256::Tag::from_slice(&unhex(sig)) == Some(state.finalize())
+    tag == state.finalize()
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    if s.len() % 2 != 0 {
-        return vec![];
+fn ticket_tag(s: &str) -> Option<hmacsha256::Tag> {
+    let mut bytes = [0u8; hmacsha256::TAGBYTES];
+    if s.len() != bytes.len() * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map_while(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    hmacsha256::Tag::from_slice(&bytes)
 }
 
 /// May the sender of a punch hole or relay request for `target` start a
@@ -666,6 +680,27 @@ mod tests {
         assert!(!ticket_valid(&format!("{old}.{}", sign("s3cret", &old)), "s3cret", "123456789"));
         // A bound ticket relabelled as cdw1 fails the HMAC too.
         assert!(!ticket_valid(&good.replacen("cdw2", "cdw1", 1), "s3cret", "987654321"));
+    }
+
+    #[test]
+    fn tickets_require_the_full_device_id_subject_and_tag() {
+        let exp = now_secs() + 60;
+        let issue = |fields: &str| format!("{fields}.{}", sign("s3cret", fields));
+        let device = "office.eu.example";
+        let ticket = issue(&format!("cdw2.{exp}.{device}.share-7"));
+        assert!(ticket_valid(&ticket, "s3cret", device));
+        assert!(!ticket_valid(&ticket, "s3cret", "office"));
+        assert!(!ticket_valid(&ticket, "s3cret", "office.eu"));
+        assert!(!ticket_valid(&format!("{ticket}zz"), "s3cret", device));
+        assert!(!ticket_valid(&ticket[..ticket.len() - 1], "s3cret", device));
+        for fields in [
+            format!("cdw1.{exp}."),
+            format!("cdw1.{exp}.web-1.extra"),
+            format!("cdw2.{exp}.office"),
+            format!("cdw2.{exp}.office."),
+        ] {
+            assert!(!ticket_valid(&issue(&fields), "s3cret", "office"));
+        }
     }
 
     #[test]

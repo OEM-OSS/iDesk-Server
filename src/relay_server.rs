@@ -126,11 +126,19 @@ const BLACKLIST_FILE: &str = "blacklist.txt";
 /// has stopped reading, and waiting would keep the pair open forever.
 const RELAY_WRITE_TIMEOUT_MS: u64 = if cfg!(test) { 300 } else { 30_000 };
 /// Most a connection may send before it is paired: its relay request, and on
-/// WebSocket the HTTP handshake too. A paired connection has no such limit.
-/// Before, a TCP frame could announce up to 1 GiB and a WebSocket message
-/// 64 MiB from a client that had not shown it knew a session.
+/// WebSocket the HTTP handshake too.
 const MAX_BEFORE_PAIRING: usize = 64 * 1024;
+/// A mixed relay buffers a whole TCP frame before writing one WebSocket
+/// message. Match the native client's WebSocket frame limit in both directions.
+/// TCP-only pairs switch to raw forwarding and do not buffer complete frames.
+const MAX_RELAY_MESSAGE: usize = 16 * 1024 * 1024;
 const BLOCKLIST_FILE: &str = "blocklist.txt";
+
+fn relay_ws_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_RELAY_MESSAGE))
+        .max_frame_size(Some(MAX_RELAY_MESSAGE))
+}
 
 fn list_key(value: &str) -> String {
     match value.parse::<IpAddr>() {
@@ -538,7 +546,15 @@ async fn make_pair(
             Ok(response)
         };
         let stream = ReadBudget::new(stream);
-        let ws_stream = timeout(5_000, tokio_tungstenite::accept_hdr_async(stream, callback)).await??;
+        let ws_stream = timeout(
+            5_000,
+            tokio_tungstenite::accept_hdr_async_with_config(
+                stream,
+                callback,
+                Some(relay_ws_config()),
+            ),
+        )
+        .await??;
         if BLOCKLIST.read().await.get(&addr.ip().to_string()).is_some() {
             log::info!("{} blocked", addr.ip());
             return Ok(());
@@ -763,7 +779,7 @@ trait StreamTrait: Send + Sync + 'static {
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()>;
     fn is_ws(&self) -> bool;
     fn set_raw(&mut self);
-    /// Lift the size limit that applies before pairing.
+    /// Switch from the handshake budget to the relay message limit.
     fn paired(&mut self);
 }
 
@@ -786,7 +802,7 @@ impl StreamTrait for FramedStream {
     }
 
     fn paired(&mut self) {
-        self.codec_mut().set_max_packet_length(usize::MAX);
+        self.codec_mut().set_max_packet_length(MAX_RELAY_MESSAGE);
     }
 }
 
@@ -889,6 +905,38 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<ReadBudget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_relay_bounds_complete_messages_and_keeps_raw_tcp() {
+        use hbb_common::tokio_util::codec::Decoder;
+
+        let config = relay_ws_config();
+        assert_eq!(config.max_frame_size, Some(MAX_RELAY_MESSAGE));
+        assert_eq!(config.max_message_size, Some(MAX_RELAY_MESSAGE));
+
+        // Check the frame boundary without allocating a large payload.
+        let header = |len: usize| BytesMut::from(&(((len as u32) << 2) | 3).to_le_bytes()[..]);
+        let (io, _) = tokio::io::duplex(64);
+        let mut tcp = FramedStream::from(io, "127.0.0.1:21117".parse().unwrap());
+        tcp.codec_mut().set_max_packet_length(MAX_BEFORE_PAIRING);
+        tcp.paired();
+        let mut codec = *tcp.codec();
+        assert!(codec
+            .decode(&mut header(MAX_RELAY_MESSAGE))
+            .unwrap()
+            .is_none());
+        let mut oversized = header(MAX_RELAY_MESSAGE + 1);
+        assert_eq!(
+            tcp.codec_mut().decode(&mut oversized).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        tcp.set_raw();
+        let mut raw = header(MAX_RELAY_MESSAGE + 1);
+        assert_eq!(
+            tcp.codec_mut().decode(&mut raw).unwrap(),
+            Some(header(MAX_RELAY_MESSAGE + 1))
+        );
+    }
 
     /// Yields `data` once, then nothing; writes hang when `stalled`.
     struct TestStream {
