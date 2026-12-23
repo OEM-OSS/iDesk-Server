@@ -606,10 +606,15 @@ async fn strict_start_allows_registration_but_waits_for_a_valid_policy() {
 async fn failed_cache_writes_retry_the_latest_policy_even_after_304_and_outage() {
     let (url, console) = start_console(serde_json::json!({"mode": "open"}));
     let dir = tempfile::tempdir().unwrap();
+    // Let hbbs initialize its identity first. A snapshot without a private
+    // key correctly triggers the existing-volume guard on a fresh start.
+    console.lock().unwrap().fail = true;
+    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_RETRY, Some(&url));
+    wait_policy(PORT_RETRY, "every device allowed").await;
     // A directory at the file path prevents atomic replacement, even as root.
     let path = dir.path().join("policy_snapshot.json");
     std::fs::create_dir(&path).unwrap();
-    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_RETRY, Some(&url));
+    console.lock().unwrap().fail = false;
     wait_policy(PORT_RETRY, "mode=open").await;
     set_policy(&console, serde_json::json!({"mode": "approved", "allow": ["current"]}));
     wait_policy(PORT_RETRY, "mode=approved allow=1").await;
