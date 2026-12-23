@@ -22,7 +22,7 @@ use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex, RwLock},
@@ -48,9 +48,10 @@ pub const DENY_UNAPPROVED: &str =
 pub const DENY_INCOMING_ONLY: &str =
     "This device is set to incoming only. It can be controlled but cannot start sessions.";
 pub const DENY_TARGET: &str = "The remote device is not approved on this server.";
+const DENY_WAITING: &str = "Device policy is unavailable. Please try again shortly.";
 
 /// What the console sends. Mode "approved" means only approved devices may
-/// use signalling; anything else is open.
+/// use signalling. Only an explicit "open" enables open access.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -74,6 +75,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn parse(body: &[u8]) -> Result<Self, String> {
+        if body.len() > MAX_SNAPSHOT_BYTES {
+            return Err("policy exceeds 16 MiB".to_owned());
+        }
+        let snap: Self = serde_json::from_slice(body).map_err(|_| "malformed policy")?;
+        match snap.mode.as_str() {
+            "open" | "approved" => Ok(snap),
+            _ => Err("missing or unknown policy mode".to_owned()),
+        }
+    }
+
     fn strict(&self) -> bool {
         self.mode == "approved"
     }
@@ -103,6 +115,7 @@ impl Snapshot {
 struct State {
     secret: String,
     snapshot: Option<Arc<Snapshot>>,
+    fail_closed: bool,
     etag: String,
     pulled_at: Option<Instant>,
 }
@@ -162,8 +175,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn snapshot() -> Option<Arc<Snapshot>> {
-    STATE.read().ok()?.snapshot.clone()
+impl State {
+    fn policy(&self) -> Result<Option<Arc<Snapshot>>, &'static str> {
+        if self.fail_closed && self.snapshot.is_none() {
+            return Err(DENY_WAITING);
+        }
+        Ok(self.snapshot.clone())
+    }
 }
 
 /// A peer finished registering from `ip`.
@@ -254,12 +272,10 @@ fn unhex(s: &str) -> Vec<u8> {
 /// May the sender of a punch hole or relay request for `target` start a
 /// session? `ip` is the TCP peer address, never a forwarded header.
 pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'static str> {
-    let (snap, secret) = match STATE.read() {
-        Ok(state) => match &state.snapshot {
-            Some(snap) => (snap.clone(), state.secret.clone()),
-            None => return Ok(()),
-        },
-        Err(_) => return Ok(()),
+    let (snap, secret) = {
+        let state = STATE.read().map_err(|_| DENY_WAITING)?;
+        let Some(snap) = state.policy()? else { return Ok(()) };
+        (snap, state.secret.clone())
     };
     if !token.is_empty() {
         if ticket_valid(token, &secret, target) {
@@ -288,9 +304,9 @@ pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'st
     }
 }
 
-/// May `target` receive a session? Only restricted in approved-only mode.
+/// May `target` receive a session under the active or pending policy?
 pub fn check_target(target: &str) -> Result<(), &'static str> {
-    match snapshot() {
+    match STATE.read().map_err(|_| DENY_WAITING)?.policy()? {
         Some(snap) if snap.strict() && !snap.approved(target) => Err(DENY_TARGET),
         _ => Ok(()),
     }
@@ -323,6 +339,7 @@ pub fn describe() -> String {
     let Ok(state) = STATE.read() else { return String::new() };
     match &state.snapshot {
         None if state.secret.is_empty() => "console link off\n".to_owned(),
+        None if state.fail_closed => "no policy yet: new sessions blocked\n".to_owned(),
         None => "no policy yet: every device allowed\n".to_owned(),
         Some(s) => format!(
             "mode={} allow={} incoming_only={} tokens={} ip_match={} last_pull={}\n",
@@ -377,6 +394,19 @@ fn save_cache(dir: &Path, body: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn load_cache(path: &Path, fail_closed: bool) -> Option<Snapshot> {
+    let mut body = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SNAPSHOT_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    let snap = Snapshot::parse(&body).ok()?;
+    // When starting in strict mode the old cache may predate a change
+    // from open to approved-only. Only the live console may reopen access.
+    (!fail_closed || snap.strict()).then_some(snap)
+}
+
 /// Start the console link if it is configured. Call from inside the runtime.
 pub fn start() {
     let Some((url, secret)) = crate::common::console_link() else {
@@ -386,17 +416,19 @@ pub fn start() {
         .and_then(|x| x.trim().parse::<u64>().ok())
         .unwrap_or(5)
         .clamp(1, 300);
+    let fail_closed = crate::common::get_arg(crate::common::POLICY_FAIL_CLOSED) == "Y";
     if let Ok(mut state) = STATE.write() {
         state.secret = secret.clone();
+        state.fail_closed = fail_closed;
     }
-    match std::fs::read_to_string(SNAPSHOT_FILE)
-        .ok()
-        .and_then(|body| serde_json::from_str::<Snapshot>(&body).ok())
-    {
+    match load_cache(Path::new(SNAPSHOT_FILE), fail_closed) {
         Some(snap) => {
             log::info!("Policy: using the cached snapshot until the console answers");
             install(snap, String::new(), false);
         }
+        None if fail_closed => log::warn!(
+            "Policy: no usable approved-only cache. Blocking new sessions until the console answers"
+        ),
         None => log::warn!(
             "Policy: none yet. Every device is allowed until the console answers"
         ),
@@ -428,8 +460,12 @@ async fn run(url: String, secret: String, every: Duration) {
         }
     });
     let mut failing = false;
+    // Keep at most one unsaved response. A 304 or a console outage must
+    // still allow a failed write to recover, even when the ETag never changes.
+    let mut pending = None;
+    let mut write_failed = false;
     loop {
-        match pull(&client, &url, &secret).await {
+        match pull(&client, &url, &secret, &mut pending).await {
             Ok(()) => {
                 if failing {
                     log::info!("Console link: reachable again");
@@ -443,12 +479,33 @@ async fn run(url: String, secret: String, every: Duration) {
                 failing = true;
             }
         }
+        if let Some(body) = pending.as_ref() {
+            match save_cache(Path::new("."), body) {
+                Ok(()) => {
+                    pending = None;
+                    if write_failed {
+                        log::info!("Policy: saved {SNAPSHOT_FILE} after retry");
+                        write_failed = false;
+                    }
+                }
+                Err(err) if !write_failed => {
+                    log::warn!("Policy: could not save {SNAPSHOT_FILE}, will retry: {err}");
+                    write_failed = true;
+                }
+                Err(_) => {}
+            }
+        }
         prune_seen();
         tokio::time::sleep(every).await;
     }
 }
 
-async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), String> {
+async fn pull(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    pending: &mut Option<Vec<u8>>,
+) -> Result<(), String> {
     let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
     let mut req = client
         .get(format!("{url}/api/server/policy"))
@@ -481,11 +538,9 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
         }
         body.extend_from_slice(&chunk);
     }
-    let snap: Snapshot = serde_json::from_slice(&body).map_err(|e| format!("bad policy: {e}"))?;
-    if let Err(err) = save_cache(Path::new("."), &body) {
-        log::warn!("Policy: could not save {SNAPSHOT_FILE}: {err}");
-    }
+    let snap = Snapshot::parse(&body)?;
     install(snap, etag, true);
+    *pending = Some(body);
     Ok(())
 }
 
@@ -523,6 +578,23 @@ async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_approved_cache_can_unlock_strict_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        assert!(load_cache(&path, true).is_none());
+        for body in ["{", "{}", r#"{"mode":"other"}"#] {
+            std::fs::write(&path, body).unwrap();
+            assert!(load_cache(&path, false).is_none());
+            assert!(load_cache(&path, true).is_none());
+        }
+        std::fs::write(&path, r#"{"mode":"open"}"#).unwrap();
+        assert!(load_cache(&path, false).is_some());
+        assert!(load_cache(&path, true).is_none());
+        std::fs::write(&path, r#"{"mode":"approved","allow":["desk"]}"#).unwrap();
+        assert!(load_cache(&path, true).unwrap().approved("desk"));
+    }
 
     #[test]
     fn cache_replacement_is_private_and_keeps_the_expected_name() {

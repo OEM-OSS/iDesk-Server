@@ -48,6 +48,9 @@ const PORT_LAN_WS: i32 = 31216;
 const PORT_WS_PROXY: i32 = 31226;
 const PORT_CONFIG: i32 = 31336;
 const PORT_EMPTY_CONFIG: i32 = 31356;
+const PORT_STRICT: i32 = 31366;
+const PORT_RETRY: i32 = 31376;
+const PORT_COLD: i32 = 31386;
 
 const SECRET: &str = "test-link-secret";
 
@@ -154,6 +157,7 @@ fn hbbs_command(dir: &std::path::Path, port: i32) -> Command {
         .env_remove("IDESK_CONSOLE_URL")
         .env_remove("IDESK_SERVER_SECRET")
         .env_remove("IDESK_POLICY_INTERVAL")
+        .env_remove("IDESK_POLICY_FAIL_CLOSED")
         .env_remove("CORTENDESK_CONSOLE_URL")
         .env_remove("CORTENDESK_SERVER_SECRET")
         .env_remove("CORTENDESK_POLICY_INTERVAL");
@@ -434,6 +438,7 @@ fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
         let mut cmd = Command::new(program);
         cmd.current_dir(dir.path())
             .env("IDESK_MANAGED_SERVER", "1")
+            .env("IDESK_POLICY_FAIL_CLOSED", "Y")
             .env("IDESK_CONSOLE_URL", "http://127.0.0.1:8080")
             .env("IDESK_SERVER_SECRET", SECRET)
             .env_remove("CORTENDESK_CONSOLE_URL")
@@ -447,6 +452,7 @@ fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
         }
         for (line, field) in [
             ("db-url=previous.sqlite", "DB_URL"),
+            ("IDESK_POLICY_FAIL_CLOSED=off", "IDESK_POLICY_FAIL_CLOSED"),
             ("CORTENDESK_CONSOLE_URL=http://previous.invalid", "IDESK_CONSOLE_URL"),
             ("cortendesk-server-secret=previous-secret", "IDESK_SERVER_SECRET"),
             ("IDESK_SERVER_SECRET=previous-secret", "IDESK_SERVER_SECRET"),
@@ -480,6 +486,19 @@ fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
         }
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn fail_closed_requires_a_valid_setting_and_console_link() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in ["Y", "unknown"] {
+        let output = hbbs_command(dir.path(), 1)
+            .env("IDESK_POLICY_FAIL_CLOSED", value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("IDESK_POLICY_FAIL_CLOSED"));
+    }
 }
 
 #[test]
@@ -541,6 +560,77 @@ async fn without_a_console_link_nothing_changes() {
     let target = Peer::register(PORT_OPEN, "open-target").await;
     let mut conn = punch(PORT_OPEN, &key, &target.id, "").await;
     assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn cold_start_is_open_by_default_when_the_console_is_down() {
+    let (url, console) = start_console(serde_json::json!({"mode": "open"}));
+    console.lock().unwrap().fail = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_COLD, Some(&url));
+    wait_policy(PORT_COLD, "every device allowed").await;
+    let target = Peer::register(PORT_COLD, "cold-target").await;
+    let mut conn = punch(PORT_COLD, &key, &target.id, "").await;
+    assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn strict_start_allows_registration_but_waits_for_a_valid_policy() {
+    let (url, console) = start_console(serde_json::json!({"mode": "approved"}));
+    console.lock().unwrap().fail = true;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "IDESK_POLICY_FAIL_CLOSED=\n").unwrap();
+    let (_hbbs, key) = spawn_hbbs_env(
+        dir.path(),
+        PORT_STRICT,
+        Some(&url),
+        &[("IDESK_POLICY_FAIL_CLOSED", "Y")],
+    );
+    wait_policy(PORT_STRICT, "new sessions blocked").await;
+    let target = Peer::register(PORT_STRICT, "strict-target").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, &ticket(60)).await;
+    assert_refused(&mut conn, "policy is unavailable", punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    let mut conn = request_relay(PORT_STRICT, &target.id, "").await;
+    assert_relay_refused(&mut conn, "policy is unavailable").await;
+    console.lock().unwrap().fail = false;
+    wait_policy(PORT_STRICT, "mode=approved").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, "").await;
+    assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    set_policy(&console, serde_json::json!({"mode": "open"}));
+    wait_policy(PORT_STRICT, "mode=open").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, "").await;
+    assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn failed_cache_writes_retry_the_latest_policy_even_after_304_and_outage() {
+    let (url, console) = start_console(serde_json::json!({"mode": "open"}));
+    let dir = tempfile::tempdir().unwrap();
+    // A directory at the file path prevents atomic replacement, even as root.
+    let path = dir.path().join("policy_snapshot.json");
+    std::fs::create_dir(&path).unwrap();
+    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_RETRY, Some(&url));
+    wait_policy(PORT_RETRY, "mode=open").await;
+    set_policy(&console, serde_json::json!({"mode": "approved", "allow": ["current"]}));
+    wait_policy(PORT_RETRY, "mode=approved allow=1").await;
+    let before = console.lock().unwrap().not_modified;
+    for _ in 0..100 {
+        if console.lock().unwrap().not_modified > before {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(console.lock().unwrap().not_modified > before);
+    console.lock().unwrap().fail = true;
+    std::fs::remove_dir(&path).unwrap();
+    for _ in 0..100 {
+        if let Ok(data) = std::fs::read_to_string(&path) {
+            assert_eq!(data, console.lock().unwrap().body);
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("policy cache did not recover after the write error");
 }
 
 /// Approved-only mode: a pending device is refused; approving it in the

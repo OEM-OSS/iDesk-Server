@@ -74,23 +74,26 @@ only to `idesk-hbbs`.
 | `IDESK_CONSOLE_URL` | `CORTENDESK_CONSOLE_URL` | Base URL the service uses to reach iDesk Web |
 | `IDESK_SERVER_SECRET` | `CORTENDESK_SERVER_SECRET` | Shared secret configured on the console |
 | `IDESK_POLICY_INTERVAL` | `CORTENDESK_POLICY_INTERVAL` | Seconds between policy fetches, default `5`, range 1 to 300 |
+| `IDESK_POLICY_FAIL_CLOSED` | — | Use `Y` to block new session requests until an approved-only cache or a live policy is available. Standalone default is `N`. |
 
-Leaving both URL and secret unset disables the link. Setting only one
+With `IDESK_POLICY_FAIL_CLOSED=Y`, both URL and secret are required.
+Otherwise leaving both unset disables the link. Setting only one
 prevents startup. Use one spelling per setting. A higher-priority file
 can override a legacy or a new name in a lower-priority source. Within the
 same source, an empty alias does not mask a non-empty value. Empty file
-placeholders for these three settings also leave inherited values intact.
+placeholders for these settings also leave inherited values intact.
 To disable the link, remove the URL and secret from every source.
 The INI reader treats inline `#` and `;` in values as literal characters.
 Place comments on their own lines. Conflicting
-non-empty aliases for any of the three settings prevent startup. Keep the
+non-empty aliases for any of the settings prevent startup. Keep the
 same shared secret on both sides when upgrading.
 
 The embedded iDesk Web entrypoint sets `IDESK_MANAGED_SERVER=1` in the
 process environment. In this mode, the peer database is `db_v2.sqlite3` in
 the server working directory. A conflicting `DB_URL`, console URL or
 server secret in the server's `.env` stops startup, including legacy
-aliases. Empty placeholders are ignored. Relay addresses, bandwidth and
+aliases. A managed `IDESK_POLICY_FAIL_CLOSED=Y` cannot be turned off in
+the server's `.env`. Empty placeholders are ignored. Relay addresses, bandwidth and
 the policy interval remain configurable. The entrypoint uses
 `idesk-utils check-config` for preflight and both daemons repeat the checks.
 Standalone deployments retain the normal precedence described above.

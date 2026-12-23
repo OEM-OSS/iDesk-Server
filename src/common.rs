@@ -137,6 +137,7 @@ pub fn set_arg(name: &str, value: &str) {
 
 const CONSOLE_URL: &str = "IDESK_CONSOLE_URL";
 const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
+pub(crate) const POLICY_FAIL_CLOSED: &str = "IDESK_POLICY_FAIL_CLOSED";
 pub(crate) const PEER_DATABASE: &str = "./db_v2.sqlite3";
 
 fn sqlite_path(db: &str) -> &Path {
@@ -166,6 +167,7 @@ fn console_key(name: &str) -> Option<&'static str> {
         "IDESK-CONSOLE-URL" | "CORTENDESK-CONSOLE-URL" => Some(CONSOLE_URL),
         "IDESK-SERVER-SECRET" | "CORTENDESK-SERVER-SECRET" => Some(SERVER_SECRET),
         "IDESK-POLICY-INTERVAL" | "CORTENDESK-POLICY-INTERVAL" => Some("IDESK_POLICY_INTERVAL"),
+        "IDESK-POLICY-FAIL-CLOSED" => Some(POLICY_FAIL_CLOSED),
         _ => None,
     }
 }
@@ -178,7 +180,14 @@ fn add_console_arg(
     key: &'static str,
     value: &str,
 ) -> Result<()> {
-    let value = value.trim();
+    let mut value = value.trim();
+    if key == POLICY_FAIL_CLOSED && !value.is_empty() {
+        value = match value.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "true" | "on" | "1" => "Y",
+            "n" | "no" | "false" | "off" | "0" => "N",
+            _ => hbb_common::bail!("Set {POLICY_FAIL_CLOSED} to Y or N"),
+        };
+    }
     if let Some(previous) = layer.get(key) {
         if value.is_empty() || previous == value {
             return Ok(());
@@ -230,6 +239,11 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
             }
         }
         if managed {
+            if link.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "Y")
+                && layer.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "N")
+            {
+                hbb_common::bail!("{POLICY_FAIL_CLOSED} in {path} conflicts with the managed iDesk Web environment");
+            }
             for key in [CONSOLE_URL, SERVER_SECRET] {
                 let Some(value) = layer.get(key).filter(|v| !v.is_empty()) else {
                     continue;
@@ -256,6 +270,9 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
     let secret = link.get(SERVER_SECRET).is_some_and(|s| !s.is_empty());
     if url != secret {
         hbb_common::bail!("Configure both {CONSOLE_URL} and {SERVER_SECRET} or leave both unset");
+    }
+    if !url && link.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "Y") {
+        hbb_common::bail!("{POLICY_FAIL_CLOSED}=Y requires {CONSOLE_URL} and {SERVER_SECRET}");
     }
     for (key, value) in link {
         set_arg(key, &value);

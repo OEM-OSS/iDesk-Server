@@ -194,6 +194,7 @@ settings to disable the link. Supplying only one prevents startup.
 | `IDESK_CONSOLE_URL` | Console base URL reachable from the service, e.g. `https://desk.example.com` |
 | `IDESK_SERVER_SECRET` | The same secret configured on the console |
 | `IDESK_POLICY_INTERVAL` | Seconds between policy requests by `idesk-hbbs`, default `5`, range 1 to 300 |
+| `IDESK_POLICY_FAIL_CLOSED` | Set to `Y` for approved-only deployments. Standalone default is `N`. Requires the console link when enabled. |
 
 Older `CORTENDESK_*` names remain supported. See
 [console settings](docs/environment-variables.md#console-settings) before
@@ -214,11 +215,18 @@ switching names.
 - `idesk-hbbs` posts the LAN address reported during setup to
   `POST /api/server/local-addrs`, so the console can show it.
 
-The console is the source of truth. If it is unreachable, `idesk-hbbs` keeps the
-last policy it got, and keeps it across restarts in `policy_snapshot.json`.
-With no policy at all, on a first start with the console down, every device is
-allowed and the log says so. This is deliberate: failing closed would stop
-every session on the server whenever the console is down.
+The console is the source of truth. During an outage `idesk-hbbs` keeps the
+last valid policy in memory and uses `policy_snapshot.json` across restarts.
+If saving fails, it retries the latest snapshot on subsequent polling cycles
+even when the console is unreachable or the policy is unchanged. Check the
+log and fix storage problems before restarting.
+
+For approved-only deployments set `IDESK_POLICY_FAIL_CLOSED=Y`. On startup,
+only a valid approved-only cache permits sessions while the console is down.
+Without one, devices can register but the ID server refuses new session
+requests until the first valid policy arrives. A live console can switch
+back to open mode. With the default `N`, a cold start without any usable
+cache allows sessions until the console answers.
 
 ### How `idesk-hbbs` knows who is asking
 
