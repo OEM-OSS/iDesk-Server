@@ -4,6 +4,8 @@
 // CHANGES.md. This file is part of a modified version of rustdesk-server,
 // distributed under the AGPL-3.0 like the original.
 
+pub(crate) mod report;
+
 use clap::App;
 use hbb_common::{
     anyhow::{Context, Result}, log, ResultType
@@ -11,6 +13,7 @@ use hbb_common::{
 use ini::Ini;
 use sodiumoxide::crypto::sign;
 use std::{
+    collections::BTreeMap,
     fs,
     io::prelude::*,
     io::Read,
@@ -18,6 +21,29 @@ use std::{
     path::{Path, PathBuf},
     time::{Instant, SystemTime},
 };
+
+/// The same relay identifier travels through hbbs signalling and both
+/// sides of an hbbr pair. Keep their wire contract identical.
+pub(crate) fn validate_relay_uuid(value: &str) -> std::result::Result<(), &'static str> {
+    const MAX_RELAY_UUID_LEN: usize = 128;
+    if value.is_empty()
+        || value.len() > MAX_RELAY_UUID_LEN
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid relay uuid");
+    }
+    Ok(())
+}
+
+/// Both services bind a WebSocket listener two ports above the base port.
+pub fn validate_port(port: i32, minimum: i32) -> Result<()> {
+    if !(minimum..=65533).contains(&port) {
+        hbb_common::bail!("Invalid port: expected {minimum}..=65533 (WebSocket uses port + 2)");
+    }
+    Ok(())
+}
 
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
     let value = value.trim();
@@ -124,35 +150,190 @@ pub fn set_arg(name: &str, value: &str) {
     std::env::set_var(arg_name(name), value);
 }
 
+const CONSOLE_URL: &str = "IDESK_CONSOLE_URL";
+const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
+pub(crate) const POLICY_FAIL_CLOSED: &str = "IDESK_POLICY_FAIL_CLOSED";
+pub(crate) const PEER_DATABASE: &str = "./db_v2.sqlite3";
+
+fn sqlite_path(db: &str) -> &Path {
+    let filename = db
+        .strip_prefix("sqlite://")
+        .or_else(|| db.strip_prefix("sqlite:"))
+        .unwrap_or(db);
+    Path::new(filename.split_once('?').map_or(filename, |(name, _)| name))
+}
+
+fn check_managed_database(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let path = sqlite_path(value);
+    if path != Path::new(PEER_DATABASE)
+        && path != Path::new("db_v2.sqlite3")
+        && path != std::env::current_dir()?.join("db_v2.sqlite3")
+    {
+        hbb_common::bail!("DB_URL conflicts with the managed iDesk Web peer database");
+    }
+    Ok(())
+}
+
+fn console_key(name: &str) -> Option<&'static str> {
+    match arg_name(name).as_str() {
+        "IDESK-CONSOLE-URL" | "CORTENDESK-CONSOLE-URL" => Some(CONSOLE_URL),
+        "IDESK-SERVER-SECRET" | "CORTENDESK-SERVER-SECRET" => Some(SERVER_SECRET),
+        "IDESK-POLICY-INTERVAL" | "CORTENDESK-POLICY-INTERVAL" => Some("IDESK_POLICY_INTERVAL"),
+        "IDESK-POLICY-FAIL-CLOSED" => Some(POLICY_FAIL_CLOSED),
+        _ => None,
+    }
+}
+
+// Resolve aliases within each source before applying the next one. Looking up
+// IDESK_* first after merging would let an inherited value override a legacy
+// name in a higher-priority file. Never include configuration values in errors.
+fn add_console_arg(
+    layer: &mut BTreeMap<&'static str, String>,
+    key: &'static str,
+    value: &str,
+) -> Result<()> {
+    let mut value = value.trim();
+    if key == POLICY_FAIL_CLOSED && !value.is_empty() {
+        value = match value.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "true" | "on" | "1" => "Y",
+            "n" | "no" | "false" | "off" | "0" => "N",
+            _ => hbb_common::bail!("Set {POLICY_FAIL_CLOSED} to Y or N"),
+        };
+    }
+    if let Some(previous) = layer.get(key) {
+        if value.is_empty() || previous == value {
+            return Ok(());
+        }
+        if !previous.is_empty() {
+            hbb_common::bail!("Conflicting aliases for {key} in the same configuration source");
+        }
+    }
+    layer.insert(key, value.to_owned());
+    Ok(())
+}
+
+pub fn load_config(config: Option<&str>) -> Result<()> {
+    // Only the Web entrypoint enables this. A legacy .env cannot opt in or out.
+    let managed = matches!(std::env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1"));
+    let mut link = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        if let Some(key) = name.to_str().and_then(console_key) {
+            let value = value.to_str().with_context(|| format!("Invalid text for {key}"))?;
+            add_console_arg(&mut link, key, value)?;
+        }
+    }
+    if managed {
+        for key in [CONSOLE_URL, SERVER_SECRET] {
+            let value = link.get(key).map(String::as_str).unwrap_or_default();
+            if value.is_empty() || (key == CONSOLE_URL && value.trim_end_matches('/').is_empty()) {
+                hbb_common::bail!("Missing managed {key} in the iDesk Web environment");
+            }
+        }
+        // The Web backup and restore routines use this path in the server directory.
+        set_arg("DB_URL", PEER_DATABASE);
+    }
+    let dotenv = Path::new(".env").try_exists()?.then_some(".env");
+    for path in dotenv.into_iter().chain(config) {
+        // Parse errors may carry the offending line, including secret values.
+        let file = Ini::load_from_file(path)
+            .map_err(|_| hbb_common::anyhow::anyhow!("Could not read or parse server configuration: {path}"))?;
+        let Some(section) = file.section(None::<String>) else {
+            continue;
+        };
+        let mut layer = BTreeMap::new();
+        for (name, value) in section.iter() {
+            if let Some(key) = console_key(name) {
+                add_console_arg(&mut layer, key, value)?;
+            } else if managed && arg_name(name) == "DB-URL" {
+                check_managed_database(value.trim())?;
+            } else {
+                set_arg(name, value);
+            }
+        }
+        if managed {
+            if link.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "Y")
+                && layer.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "N")
+            {
+                hbb_common::bail!("{POLICY_FAIL_CLOSED} in {path} conflicts with the managed iDesk Web environment");
+            }
+            for key in [CONSOLE_URL, SERVER_SECRET] {
+                let Some(value) = layer.get(key).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let expected = &link[key];
+                let matches = if key == CONSOLE_URL {
+                    value.trim_end_matches('/') == expected.trim_end_matches('/')
+                } else {
+                    value == expected
+                };
+                if !matches {
+                    hbb_common::bail!("{key} in {path} conflicts with the managed iDesk Web environment");
+                }
+            }
+        }
+        // An empty template in a higher-priority file must not silently
+        // disable policy enforcement inherited from the service environment.
+        link.extend(layer.into_iter().filter(|(_, value)| !value.is_empty()));
+    }
+
+    let url = link
+        .get(CONSOLE_URL)
+        .is_some_and(|s| !s.trim_end_matches('/').is_empty());
+    let secret = link.get(SERVER_SECRET).is_some_and(|s| !s.is_empty());
+    if url != secret {
+        hbb_common::bail!("Configure both {CONSOLE_URL} and {SERVER_SECRET} or leave both unset");
+    }
+    if !url && link.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "Y") {
+        hbb_common::bail!("{POLICY_FAIL_CLOSED}=Y requires {CONSOLE_URL} and {SERVER_SECRET}");
+    }
+    for (key, value) in link {
+        set_arg(key, &value);
+    }
+    Ok(())
+}
+
+pub fn console_link() -> Option<(String, String)> {
+    let url = get_arg(CONSOLE_URL).trim_end_matches('/').to_owned();
+    let secret = get_arg(SERVER_SECRET);
+    if url.is_empty() || secret.is_empty() {
+        log::info!("Console link off: set {CONSOLE_URL} and {SERVER_SECRET} to enable it");
+        return None;
+    }
+    Some((url, secret))
+}
+
+// Old standalone services could supply the identity solely through KEY.
+// Never silently switch that installation to a new, file-based identity.
+pub fn check_key_override(explicit: Option<&str>) -> Result<()> {
+    if matches!(explicit, Some("_" | "-"))
+        && !matches!(get_arg("KEY").trim(), "" | "_" | "-")
+    {
+        hbb_common::bail!(
+            "File-based -k conflicts with KEY. Verify the original identity before removing KEY or the command-line override."
+        );
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
-pub fn init_args(args: &str, name: &str, about: &str) {
+pub fn init_args(args: &str, name: &str, about: &str) -> Result<()> {
     let matches = App::new(name)
         .version(crate::version::VERSION)
-        .author("CortenDesk — a fork of rustdesk-server <https://github.com/marcpope/cortendesk-server>")
+        .author("iDesk")
         .about(about)
         .args_from_usage(args)
         .get_matches();
-    if let Ok(v) = Ini::load_from_file(".env") {
-        if let Some(section) = v.section(None::<String>) {
-            section
-                .iter()
-                .for_each(|(k, v)| set_arg(k, v));
-        }
-    }
-    if let Some(config) = matches.value_of("config") {
-        if let Ok(v) = Ini::load_from_file(config) {
-            if let Some(section) = v.section(None::<String>) {
-                section
-                    .iter()
-                    .for_each(|(k, v)| set_arg(k, v));
-            }
-        }
-    }
+    load_config(matches.value_of("config"))?;
+    check_key_override(matches.value_of("key"))?;
     for (k, v) in matches.args {
         if let Some(v) = v.vals.first() {
             set_arg(k, &v.to_string_lossy());
         }
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -349,6 +530,10 @@ fn write_public_key(path: &str, pk: &str, required: bool) -> ResultType<()> {
 }
 
 pub fn gen_sk(wait: u64) -> ResultType<(String, Option<sign::SecretKey>)> {
+    gen_sk_for_db(wait, PEER_DATABASE)
+}
+
+pub(crate) fn gen_sk_for_db(wait: u64, db: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
     let sk_file = "id_ed25519";
     let pub_file = format!("{sk_file}.pub");
     if wait > 0 && !std::path::Path::new(sk_file).exists() {
@@ -370,6 +555,15 @@ pub fn gen_sk(wait: u64) -> ResultType<(String, Option<sign::SecretKey>)> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).context("Failed to open private key"),
+    }
+    let db_path = sqlite_path(db);
+    if Path::new(&pub_file).try_exists()?
+        || Path::new("policy_snapshot.json").try_exists()?
+        || (db_path.try_exists()? && fs::metadata(db_path)?.len() != 0)
+    {
+        hbb_common::bail!(
+            "Existing server data without id_ed25519. Restore the original private key and verify the data mount before starting."
+        );
     }
     let gen_func = || {
         let (tmp, sk) = sign::gen_keypair();
@@ -521,32 +715,48 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
+    fn listener_ports_leave_room_for_the_websocket() {
+        for port in [i32::MIN, 0, 2, 65534, 65535, i32::MAX] {
+            assert!(validate_port(port, 3).is_err());
+        }
+        assert!(validate_port(3, 3).is_ok());
+        assert!(validate_port(1, 1).is_ok());
+        assert!(validate_port(65533, 1).is_ok());
+    }
+
+    #[test]
+    fn ini_preserves_inline_punctuation_in_console_secrets() {
+        let file = Ini::load_from_str("IDESK_SERVER_SECRET=part#two;three\n").unwrap();
+        assert_eq!(file.general_section().get(SERVER_SECRET), Some("part#two;three"));
+    }
+
+    #[test]
     fn argument_names_ignore_case_and_separator() {
         let aliases = [
-            "RUSTDESK-CONFIG-ALIAS-TEST",
-            "RUSTDESK_CONFIG_ALIAS_TEST",
-            "rustdesk-config-alias-test",
-            "rustdesk_config_alias_test",
-            "RustDesk_Config-Alias_Test",
+            "IDESK-CONFIG-ALIAS-TEST",
+            "IDESK_CONFIG_ALIAS_TEST",
+            "idesk-config-alias-test",
+            "idesk_config_alias_test",
+            "iDesk_Config-Alias_Test",
         ];
         for alias in aliases {
             std::env::remove_var(alias);
         }
         for alias in aliases {
             std::env::set_var(alias, alias);
-            assert_eq!(get_arg("RUSTDESK_CONFIG_ALIAS_TEST"), alias);
+            assert_eq!(get_arg("IDESK_CONFIG_ALIAS_TEST"), alias);
             std::env::remove_var(alias);
         }
-        set_arg("rustdesk_config_alias_test", "normalized");
+        set_arg("idesk_config_alias_test", "normalized");
         assert_eq!(
-            std::env::var("RUSTDESK-CONFIG-ALIAS-TEST").unwrap(),
+            std::env::var("IDESK-CONFIG-ALIAS-TEST").unwrap(),
             "normalized"
         );
-        std::env::set_var("RUSTDESK_CONFIG_ALIAS_TEST", "inherited");
-        set_arg("rustdesk-config-alias-test", "higher-priority");
-        assert_eq!(get_arg("rustdesk_config_alias_test"), "higher-priority");
-        std::env::remove_var("RUSTDESK-CONFIG-ALIAS-TEST");
-        std::env::remove_var("RUSTDESK_CONFIG_ALIAS_TEST");
+        std::env::set_var("IDESK_CONFIG_ALIAS_TEST", "inherited");
+        set_arg("idesk-config-alias-test", "higher-priority");
+        assert_eq!(get_arg("idesk_config_alias_test"), "higher-priority");
+        std::env::remove_var("IDESK-CONFIG-ALIAS-TEST");
+        std::env::remove_var("IDESK_CONFIG_ALIAS_TEST");
     }
 
     fn xff(values: &[&str]) -> tungstenite::http::HeaderMap {
@@ -683,7 +893,7 @@ mod tests {
     fn private_key_file_permissions() {
         use std::process::Command;
 
-        const CHILD_ENV: &str = "CORTENDESK_PRIVATE_KEY_TEST_CHILD";
+        const CHILD_ENV: &str = "IDESK_PRIVATE_KEY_TEST_CHILD";
         const CHILD_COMPLETED: &str = "private_key_test_child_completed";
         const TEST_NAME: &str = "common::tests::private_key_file_permissions";
         if std::env::var_os(CHILD_ENV).is_some() {
@@ -747,10 +957,24 @@ mod tests {
         let pub_file = "id_ed25519.pub";
         let pub_mode = || fs::metadata(pub_file).unwrap().permissions().mode() & 0o777;
         let mismatched_key = base64::encode(sign::gen_keypair().0);
-        // A stale .pub without a private key: a new pair is made and the
-        // .pub rewritten to match it.
+        // Losing only the private key must never silently replace the identity.
         fs::write(pub_file, &mismatched_key).unwrap();
+        assert!(gen_sk(0).is_err());
+        assert!(!Path::new(sk_file).exists());
+        assert_eq!(fs::read_to_string(pub_file).unwrap(), mismatched_key);
+        fs::remove_file(pub_file).unwrap();
+        for marker in [PEER_DATABASE, "policy_snapshot.json"] {
+            fs::write(marker, b"previous").unwrap();
+            assert!(gen_sk(0).is_err());
+            assert!(!Path::new(sk_file).exists() && !Path::new(pub_file).exists());
+            fs::remove_file(marker).unwrap();
+        }
+        fs::write("other.sqlite", b"previous").unwrap();
+        assert!(gen_sk_for_db(0, "sqlite://other.sqlite?mode=rw").is_err());
+        assert!(!Path::new(sk_file).exists());
+        fs::write(PEER_DATABASE, b"").unwrap();
         let public_key = gen_sk(0).unwrap().0;
+        fs::remove_file(PEER_DATABASE).unwrap();
         assert_ne!(public_key, mismatched_key);
         assert_eq!(fs::read_to_string(pub_file).unwrap(), public_key);
         assert_eq!(pub_mode(), PUBLIC_KEY_FILE_MODE);

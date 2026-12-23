@@ -2,13 +2,13 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
-//! Device access policy from a CortenDesk console, and LAN address reports
+//! Device access policy from an iDesk console, and LAN address reports
 //! back to it.
 //!
 //! The console decides which devices may use this server. hbbs pulls that
 //! decision as a snapshot every few seconds and enforces it from memory, so no
 //! signalling request waits on HTTP. Nothing here runs unless both
-//! `CORTENDESK_CONSOLE_URL` and `CORTENDESK_SERVER_SECRET` are set.
+//! `IDESK_CONSOLE_URL` and `IDESK_SERVER_SECRET` are set.
 //!
 //! Who is asking: a punch hole or relay request names only the target. The
 //! initiator is identified, in order, by a console-signed web client ticket in
@@ -16,12 +16,16 @@
 //! clients), or by its public IP matched against peers registered from that IP
 //! in the last 30 seconds.
 
+use crate::common::report::{self, Outcome};
 use hbb_common::{log, tokio};
+use once_cell::sync::OnceCell;
 use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
     collections::{HashMap, HashSet},
+    io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -29,11 +33,13 @@ use std::{
 /// Last good snapshot, kept in the working directory next to the key pair so a
 /// restart with the console down still enforces it.
 const SNAPSHOT_FILE: &str = "policy_snapshot.json";
+const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer counts as registered from an IP for this long. Matches REG_TIMEOUT.
 const REG_WINDOW: Duration = Duration::from_secs(30);
 /// Report an unchanged LAN address again only after this long.
 const LOCAL_ADDR_RESEND: Duration = Duration::from_secs(600);
 const MAX_PENDING_REPORTS: usize = 5000;
+const MAX_SENT_REPORTS: usize = 10_000;
 const TICKET_PREFIX: &str = "cdw1";
 /// A ticket bound to one target device (console share links).
 const BOUND_TICKET_PREFIX: &str = "cdw2";
@@ -43,9 +49,10 @@ pub const DENY_UNAPPROVED: &str =
 pub const DENY_INCOMING_ONLY: &str =
     "This device is set to incoming only. It can be controlled but cannot start sessions.";
 pub const DENY_TARGET: &str = "The remote device is not approved on this server.";
+const DENY_WAITING: &str = "Device policy is unavailable. Please try again shortly.";
 
 /// What the console sends. Mode "approved" means only approved devices may
-/// use signalling; anything else is open.
+/// use signalling. Only an explicit "open" enables open access.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -69,6 +76,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn parse(body: &[u8]) -> Result<Self, String> {
+        if body.len() > MAX_SNAPSHOT_BYTES {
+            return Err("policy exceeds 16 MiB".to_owned());
+        }
+        let snap: Self = serde_json::from_slice(body).map_err(|_| "malformed policy")?;
+        match snap.mode.as_str() {
+            "open" | "approved" => Ok(snap),
+            _ => Err("missing or unknown policy mode".to_owned()),
+        }
+    }
+
     fn strict(&self) -> bool {
         self.mode == "approved"
     }
@@ -98,6 +116,7 @@ impl Snapshot {
 struct State {
     secret: String,
     snapshot: Option<Arc<Snapshot>>,
+    fail_closed: bool,
     etag: String,
     pulled_at: Option<Instant>,
 }
@@ -114,10 +133,36 @@ struct Reports {
     sent: HashMap<String, (IpAddr, Instant)>,
 }
 
+impl Reports {
+    fn finish(&mut self, row: AddrReport, result: Outcome) {
+        match result {
+            Outcome::Sent => {
+                // At capacity an uncached ID may be reported again. Avoid
+                // discarding new addresses just to keep deduplication state.
+                if self.sent.len() < MAX_SENT_REPORTS || self.sent.contains_key(&row.id) {
+                    self.sent.insert(row.id, (row.ip, Instant::now()));
+                }
+            }
+            Outcome::Retry if self.pending.len() < MAX_PENDING_REPORTS => {
+                // A newer address received during the request takes priority.
+                self.pending.entry(row.id).or_insert((row.ip, row.seen_at));
+            }
+            _ => {}
+        }
+    }
+}
+
 lazy_static::lazy_static! {
     static ref STATE: RwLock<State> = Default::default();
-    static ref SEEN: Mutex<Seen> = Default::default();
     static ref REPORTS: Mutex<Reports> = Default::default();
+}
+
+// Only the console link uses the registration index. In standalone mode
+// no HTTP task runs to prune it, so never create it in the first place.
+static SEEN: OnceCell<Mutex<Seen>> = OnceCell::new();
+
+pub(crate) fn enable_registration_tracking() {
+    SEEN.get_or_init(Mutex::default);
 }
 
 fn norm(ip: IpAddr) -> IpAddr {
@@ -138,14 +183,24 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn snapshot() -> Option<Arc<Snapshot>> {
-    STATE.read().ok()?.snapshot.clone()
+impl State {
+    fn policy(&self) -> Result<Option<Arc<Snapshot>>, &'static str> {
+        if self.fail_closed && self.snapshot.is_none() {
+            return Err(DENY_WAITING);
+        }
+        Ok(self.snapshot.clone())
+    }
 }
 
 /// A peer finished registering from `ip`.
 pub fn note_registration(id: &str, ip: IpAddr) {
+    record_registration(&SEEN, id, ip);
+}
+
+fn record_registration(cache: &OnceCell<Mutex<Seen>>, id: &str, ip: IpAddr) {
+    let Some(index) = cache.get() else { return };
+    let Ok(mut seen) = index.lock() else { return };
     let ip = norm(ip);
-    let Ok(mut seen) = SEEN.lock() else { return };
     if let Some(old) = seen.by_id.insert(id.to_owned(), ip) {
         if old != ip {
             if let Some(ids) = seen.by_ip.get_mut(&old) {
@@ -162,7 +217,9 @@ pub fn note_registration(id: &str, ip: IpAddr) {
 /// Peers registered from `ip` recently, not counting `target`: a device never
 /// connects to itself, so the target cannot be the one asking.
 pub(crate) fn candidates(ip: IpAddr, target: &str) -> Vec<String> {
-    let Ok(seen) = SEEN.lock() else { return vec![] };
+    let Some(seen) = SEEN.get().and_then(|index| index.lock().ok()) else {
+        return vec![];
+    };
     seen.by_ip
         .get(&norm(ip))
         .map(|ids| {
@@ -175,7 +232,9 @@ pub(crate) fn candidates(ip: IpAddr, target: &str) -> Vec<String> {
 }
 
 fn prune_seen() {
-    let Ok(mut seen) = SEEN.lock() else { return };
+    let Some(mut seen) = SEEN.get().and_then(|index| index.lock().ok()) else {
+        return;
+    };
     let keep = REG_WINDOW * 2;
     seen.by_ip.retain(|_, ids| {
         ids.retain(|_, tm| tm.elapsed() < keep);
@@ -196,7 +255,7 @@ fn ticket_valid(token: &str, secret: &str, target: &str) -> bool {
         return false;
     }
     let Some((signed, sig)) = token.rsplit_once('.') else { return false };
-    let mut parts = signed.split('.');
+    let mut parts = signed.splitn(3, '.');
     let bound = match parts.next() {
         Some(TICKET_PREFIX) => false,
         Some(BOUND_TICKET_PREFIX) => true,
@@ -208,34 +267,46 @@ fn ticket_valid(token: &str, secret: &str, target: &str) -> bool {
     if expiry < now_secs() {
         return false;
     }
-    if bound && (target.is_empty() || parts.next() != Some(target)) {
+    let Some(rest) = parts.next() else { return false };
+    let subject = if bound {
+        // A device ID may contain dots. Only the last delimiter separates
+        // that ID from the share subject.
+        let Some((device, subject)) = rest.rsplit_once('.') else { return false };
+        if device.is_empty() || device != target {
+            return false;
+        }
+        subject
+    } else {
+        rest
+    };
+    if subject.is_empty() || subject.contains('.') {
         return false;
     }
+    let Some(tag) = ticket_tag(sig) else { return false };
     let mut state = hmacsha256::State::init(secret.as_bytes());
     state.update(signed.as_bytes());
     // Tag comparison is constant time.
-    hmacsha256::Tag::from_slice(&unhex(sig)) == Some(state.finalize())
+    tag == state.finalize()
 }
 
-fn unhex(s: &str) -> Vec<u8> {
-    if s.len() % 2 != 0 {
-        return vec![];
+fn ticket_tag(s: &str) -> Option<hmacsha256::Tag> {
+    let mut bytes = [0u8; hmacsha256::TAGBYTES];
+    if s.len() != bytes.len() * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map_while(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    hmacsha256::Tag::from_slice(&bytes)
 }
 
 /// May the sender of a punch hole or relay request for `target` start a
 /// session? `ip` is the TCP peer address, never a forwarded header.
 pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'static str> {
-    let (snap, secret) = match STATE.read() {
-        Ok(state) => match &state.snapshot {
-            Some(snap) => (snap.clone(), state.secret.clone()),
-            None => return Ok(()),
-        },
-        Err(_) => return Ok(()),
+    let (snap, secret) = {
+        let state = STATE.read().map_err(|_| DENY_WAITING)?;
+        let Some(snap) = state.policy()? else { return Ok(()) };
+        (snap, state.secret.clone())
     };
     if !token.is_empty() {
         if ticket_valid(token, &secret, target) {
@@ -264,9 +335,9 @@ pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'st
     }
 }
 
-/// May `target` receive a session? Only restricted in approved-only mode.
+/// May `target` receive a session under the active or pending policy?
 pub fn check_target(target: &str) -> Result<(), &'static str> {
-    match snapshot() {
+    match STATE.read().map_err(|_| DENY_WAITING)?.policy()? {
         Some(snap) if snap.strict() && !snap.approved(target) => Err(DENY_TARGET),
         _ => Ok(()),
     }
@@ -276,10 +347,13 @@ pub fn check_target(target: &str) -> Result<(), &'static str> {
 /// the IP that peer registered from, and is new or not reported lately.
 pub fn note_local_addr(id: &str, local_addr: SocketAddr, from: IpAddr) {
     let lan = norm(local_addr.ip());
-    if id.is_empty() || lan.is_unspecified() || lan.is_loopback() {
+    if !report::valid_field(id, 100) || lan.is_unspecified() || lan.is_loopback() {
         return;
     }
-    let registered = SEEN.lock().ok().and_then(|s| s.by_id.get(id).copied());
+    let registered = SEEN
+        .get()
+        .and_then(|index| index.lock().ok())
+        .and_then(|s| s.by_id.get(id).copied());
     if registered != Some(norm(from)) {
         return;
     }
@@ -299,6 +373,7 @@ pub fn describe() -> String {
     let Ok(state) = STATE.read() else { return String::new() };
     match &state.snapshot {
         None if state.secret.is_empty() => "console link off\n".to_owned(),
+        None if state.fail_closed => "no policy yet: new sessions blocked\n".to_owned(),
         None => "no policy yet: every device allowed\n".to_owned(),
         Some(s) => format!(
             "mode={} allow={} incoming_only={} tokens={} ip_match={} last_pull={}\n",
@@ -338,63 +413,69 @@ fn install(snap: Snapshot, etag: String, pulled: bool) {
     }
 }
 
-fn save_cache(body: &str) {
-    let tmp = format!("{SNAPSHOT_FILE}.tmp");
-    let res = std::fs::write(&tmp, body).and_then(|_| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, SNAPSHOT_FILE)
-    });
-    if let Err(err) = res {
-        log::warn!("Policy: could not save {SNAPSHOT_FILE}: {err}");
+fn save_cache(dir: &Path, body: &[u8]) -> io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("policy_snapshot.json.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
+    let mut tmp = builder.tempfile_in(dir)?;
+    tmp.write_all(body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(SNAPSHOT_FILE)).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn load_cache(path: &Path, fail_closed: bool) -> Option<Snapshot> {
+    let mut body = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SNAPSHOT_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    let snap = Snapshot::parse(&body).ok()?;
+    // When starting in strict mode the old cache may predate a change
+    // from open to approved-only. Only the live console may reopen access.
+    (!fail_closed || snap.strict()).then_some(snap)
 }
 
 /// Start the console link if it is configured. Call from inside the runtime.
 pub fn start() {
-    let url = crate::common::get_arg_opt("CORTENDESK_CONSOLE_URL")
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_owned();
-    let secret = crate::common::get_arg_opt("CORTENDESK_SERVER_SECRET")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if url.is_empty() || secret.is_empty() {
-        log::info!("Console link off: set CORTENDESK_CONSOLE_URL and CORTENDESK_SERVER_SECRET to enforce device policy");
+    let Some((url, secret)) = crate::common::console_link() else {
         return;
-    }
-    let interval = crate::common::get_arg_opt("CORTENDESK_POLICY_INTERVAL")
+    };
+    enable_registration_tracking();
+    let interval = crate::common::get_arg_opt("IDESK_POLICY_INTERVAL")
         .and_then(|x| x.trim().parse::<u64>().ok())
         .unwrap_or(5)
         .clamp(1, 300);
+    let fail_closed = crate::common::get_arg(crate::common::POLICY_FAIL_CLOSED) == "Y";
     if let Ok(mut state) = STATE.write() {
         state.secret = secret.clone();
+        state.fail_closed = fail_closed;
     }
-    match std::fs::read_to_string(SNAPSHOT_FILE)
-        .ok()
-        .and_then(|body| serde_json::from_str::<Snapshot>(&body).ok())
-    {
+    match load_cache(Path::new(SNAPSHOT_FILE), fail_closed) {
         Some(snap) => {
             log::info!("Policy: using the cached snapshot until the console answers");
             install(snap, String::new(), false);
         }
+        None if fail_closed => log::warn!(
+            "Policy: no usable approved-only cache. Blocking new sessions until the console answers"
+        ),
         None => log::warn!(
-            "Policy: none yet. Every device is allowed until the console at {url} answers"
+            "Policy: none yet. Every device is allowed until the console answers"
         ),
     }
-    log::info!("Console link: {url}, policy every {interval}s");
+    log::info!("Console link: policy every {interval}s");
     tokio::spawn(run(url, secret, Duration::from_secs(interval)));
 }
 
 async fn run(url: String, secret: String, every: Duration) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent(format!("cortendesk-server/{}", crate::version::VERSION))
+        .user_agent(format!("idesk-server/{}", crate::version::VERSION))
         .build()
     {
         Ok(c) => c,
@@ -403,9 +484,23 @@ async fn run(url: String, secret: String, every: Duration) {
             return;
         }
     };
+    // A slow or rejected report must not delay refreshing access policies.
+    let reporter = client.clone();
+    let endpoint = format!("{url}/api/server/local-addrs");
+    let report_secret = secret.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            flush_addresses(&reporter, &endpoint, &report_secret).await;
+        }
+    });
     let mut failing = false;
+    // Keep at most one unsaved response. A 304 or a console outage must
+    // still allow a failed write to recover, even when the ETag never changes.
+    let mut pending = None;
+    let mut write_failed = false;
     loop {
-        match pull(&client, &url, &secret).await {
+        match pull(&client, &url, &secret, &mut pending).await {
             Ok(()) => {
                 if failing {
                     log::info!("Console link: reachable again");
@@ -419,13 +514,33 @@ async fn run(url: String, secret: String, every: Duration) {
                 failing = true;
             }
         }
-        report(&client, &url, &secret).await;
+        if let Some(body) = pending.as_ref() {
+            match save_cache(Path::new("."), body) {
+                Ok(()) => {
+                    pending = None;
+                    if write_failed {
+                        log::info!("Policy: saved {SNAPSHOT_FILE} after retry");
+                        write_failed = false;
+                    }
+                }
+                Err(err) if !write_failed => {
+                    log::warn!("Policy: could not save {SNAPSHOT_FILE}, will retry: {err}");
+                    write_failed = true;
+                }
+                Err(_) => {}
+            }
+        }
         prune_seen();
         tokio::time::sleep(every).await;
     }
 }
 
-async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), String> {
+async fn pull(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    pending: &mut Option<Vec<u8>>,
+) -> Result<(), String> {
     let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
     let mut req = client
         .get(format!("{url}/api/server/policy"))
@@ -433,7 +548,7 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let mut res = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = res.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
         if let Ok(mut state) = STATE.write() {
@@ -450,65 +565,103 @@ async fn pull(client: &reqwest::Client, url: &str, secret: &str) -> Result<(), S
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let body = res.text().await.map_err(|e| e.to_string())?;
-    let snap: Snapshot = serde_json::from_str(&body).map_err(|e| format!("bad policy: {e}"))?;
-    save_cache(&body);
+    // Enforce the limit on the decoded body, including gzip and chunked HTTP.
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
+            return Err("policy response exceeds 16 MiB".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let snap = Snapshot::parse(&body)?;
     install(snap, etag, true);
+    *pending = Some(body);
     Ok(())
 }
 
 #[derive(Serialize)]
 struct AddrReport {
     id: String,
-    ip: String,
+    ip: IpAddr,
     seen_at: u64,
 }
 
-async fn report(client: &reqwest::Client, url: &str, secret: &str) {
-    let batch: Vec<(String, IpAddr, u64)> = match REPORTS.lock() {
-        Ok(mut r) => r
-            .pending
-            .drain()
-            .map(|(id, (ip, at))| (id, ip, at))
-            .collect(),
+async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str) {
+    let batch: Vec<_> = match REPORTS.lock() {
+        Ok(mut r) => {
+            r.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
+            r.pending
+                .drain()
+                .map(|(id, (ip, seen_at))| AddrReport { id, ip, seen_at })
+                .collect()
+        }
         Err(_) => return,
     };
     if batch.is_empty() {
         return;
     }
-    let addrs: Vec<AddrReport> = batch
-        .iter()
-        .map(|(id, ip, at)| AddrReport {
-            id: id.clone(),
-            ip: ip.to_string(),
-            seen_at: *at,
-        })
-        .collect();
-    let ok = client
-        .post(format!("{url}/api/server/local-addrs"))
-        .bearer_auth(secret)
-        .json(&serde_json::json!({ "addrs": addrs }))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    let Ok(mut reports) = REPORTS.lock() else { return };
-    for (id, ip, at) in batch {
-        if ok {
-            reports.sent.insert(id, (ip, Instant::now()));
-        } else if reports.pending.len() < MAX_PENDING_REPORTS {
-            // Keep it for the next round unless a newer address arrived.
-            reports.pending.entry(id).or_insert((ip, at));
-        }
+    let results = report::send(client, endpoint, secret, "addrs", &batch).await;
+    if results.contains(&Outcome::Retry) {
+        log::debug!("Console link: LAN address reports pending, retrying next round");
     }
-    if !ok {
-        log::debug!("Console link: LAN address report failed, retrying next round");
+    let Ok(mut reports) = REPORTS.lock() else { return };
+    for (row, result) in batch.into_iter().zip(results) {
+        reports.finish(row, result);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_approved_cache_can_unlock_strict_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        assert!(load_cache(&path, true).is_none());
+        for body in ["{", "{}", r#"{"mode":"other"}"#] {
+            std::fs::write(&path, body).unwrap();
+            assert!(load_cache(&path, false).is_none());
+            assert!(load_cache(&path, true).is_none());
+        }
+        std::fs::write(&path, r#"{"mode":"open"}"#).unwrap();
+        assert!(load_cache(&path, false).is_some());
+        assert!(load_cache(&path, true).is_none());
+        std::fs::write(&path, r#"{"mode":"approved","allow":["desk"]}"#).unwrap();
+        assert!(load_cache(&path, true).unwrap().approved("desk"));
+    }
+
+    #[test]
+    fn cache_replacement_is_private_and_keeps_the_expected_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        std::fs::write(&path, b"old").unwrap();
+        save_cache(dir.path(), b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn retry_preserves_newer_lan_reports_and_sent_cache_is_bounded() {
+        let mut reports = Reports::default();
+        let ip = "192.168.77.20".parse().unwrap();
+        let row = |id: String| AddrReport { id, ip, seen_at: 1 };
+        reports.pending.insert("device".into(), (ip, 2));
+        reports.finish(row("device".into()), Outcome::Retry);
+        reports.finish(row("bad".into()), Outcome::Rejected);
+        assert_eq!(reports.pending.len(), 1);
+        assert_eq!(reports.pending["device"], (ip, 2));
+        for n in 0..=MAX_SENT_REPORTS {
+            reports.finish(row(n.to_string()), Outcome::Sent);
+        }
+        assert_eq!(reports.sent.len(), MAX_SENT_REPORTS);
+    }
 
     fn sign(secret: &str, signed: &str) -> String {
         let mut state = hmacsha256::State::init(secret.as_bytes());
@@ -551,6 +704,27 @@ mod tests {
     }
 
     #[test]
+    fn tickets_require_the_full_device_id_subject_and_tag() {
+        let exp = now_secs() + 60;
+        let issue = |fields: &str| format!("{fields}.{}", sign("s3cret", fields));
+        let device = "office.eu.example";
+        let ticket = issue(&format!("cdw2.{exp}.{device}.share-7"));
+        assert!(ticket_valid(&ticket, "s3cret", device));
+        assert!(!ticket_valid(&ticket, "s3cret", "office"));
+        assert!(!ticket_valid(&ticket, "s3cret", "office.eu"));
+        assert!(!ticket_valid(&format!("{ticket}zz"), "s3cret", device));
+        assert!(!ticket_valid(&ticket[..ticket.len() - 1], "s3cret", device));
+        for fields in [
+            format!("cdw1.{exp}."),
+            format!("cdw1.{exp}.web-1.extra"),
+            format!("cdw2.{exp}.office"),
+            format!("cdw2.{exp}.office."),
+        ] {
+            assert!(!ticket_valid(&issue(&fields), "s3cret", "office"));
+        }
+    }
+
+    #[test]
     fn open_mode_only_stops_incoming_only_devices() {
         let snap = Snapshot {
             mode: "open".into(),
@@ -580,7 +754,23 @@ mod tests {
     }
 
     #[test]
+    fn registrations_are_only_tracked_for_the_console_link() {
+        let index = OnceCell::<Mutex<Seen>>::new();
+        let ip = "192.0.2.4".parse().unwrap();
+        record_registration(&index, "standalone", ip);
+        assert!(index.get().is_none());
+
+        index.get_or_init(Mutex::default);
+        record_registration(&index, "linked", ip);
+        let seen = index.get().unwrap().lock().unwrap();
+        assert_eq!(seen.by_id.len(), 1);
+        assert_eq!(seen.by_id.get("linked"), Some(&ip));
+        assert!(seen.by_ip[&ip].contains_key("linked"));
+    }
+
+    #[test]
     fn ipv4_mapped_addresses_match_plain_ipv4() {
+        enable_registration_tracking();
         let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
         let plain: IpAddr = "10.1.2.3".parse().unwrap();
         note_registration("unit-peer-a", mapped);

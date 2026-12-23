@@ -62,7 +62,7 @@ async fn command(port: u16, cmd: &str) -> String {
 #[tokio::test]
 async fn always_use_relay_keeps_the_relay_servers() {
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir.path())
         .args(["-p", &PORT_HBBS.to_string(), "-r", "127.0.0.1:21117"])
         .env_remove("RELAY_SERVERS")
@@ -91,7 +91,7 @@ async fn always_use_relay_keeps_the_relay_servers() {
 #[tokio::test]
 async fn long_console_reply_arrives_whole() {
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir.path())
         .args(["-p", &PORT_HBBR.to_string()])
         .env_remove("KEY")
@@ -153,7 +153,7 @@ async fn register_ws(id: &str, uuid: &[u8]) -> (Ws, register_pk_response::Result
 #[tokio::test]
 async fn release_id_frees_an_id_for_another_machine() {
     let dir = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir.path())
         .args(["-p", &PORT_RELEASE.to_string()])
         .env_remove("DB_URL")
@@ -179,7 +179,7 @@ async fn release_id_frees_an_id_for_another_machine() {
     // Known only to the database: hbbs restarted since it registered.
     drop(_new);
     drop(_hbbs);
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir.path())
         .args(["-p", &PORT_RELEASE.to_string()])
         .env_remove("DB_URL")

@@ -205,21 +205,9 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
-const MAX_RELAY_UUID_LEN: usize = 128;
-
-// The peer sends this uuid to whatever relay_server names, so keep control
-// bytes out of it (#21). RustDesk clients refuse the same set on their side.
-fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
-    if value.is_empty()
-        || value.len() > MAX_RELAY_UUID_LEN
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("invalid relay uuid");
-    }
-    Ok(())
-}
+// Native clients send a binary device identifier or a legacy machine ID.
+// Unlike the relay uuid, its contents are opaque.
+const MAX_DEVICE_UUID_LEN: usize = 128;
 
 // A peer acknowledging a RequestRelay leaves both fields empty.
 fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'static str> {
@@ -404,11 +392,14 @@ impl RendezvousServer {
         key: &str,
         rmem: usize,
     ) -> ResultType<()> {
+        crate::common::validate_port(port, 3)?;
         init_trusted_proxies()?;
-        let (key, sk) = Self::get_server_sk(key)?;
+        // Check the original database location before creating any identity files.
+        let db = database_url()?;
+        let (key, sk) = Self::get_server_sk(key, &db)?;
         let nat_port = port - 1;
         let ws_port = port + 2;
-        let pm = PeerMap::new().await?;
+        let pm = PeerMap::new(&db).await?;
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
@@ -499,10 +490,10 @@ impl RendezvousServer {
                         let mut test_addr = test_addr;
                         test_addr.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                         if let Err(err) = test_hbbs(test_addr).await {
-                            log::error!("Failed to run hbbs test with {test_addr}: {err}");
+                            log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
                         }
                     } else {
-                        log::error!("Failed to run hbbs test with {test_addr}: {err}");
+                        log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
                     }
                 }
             });
@@ -772,7 +763,9 @@ impl RendezvousServer {
         addr: SocketAddr,
         connection: Option<&Connection>,
     ) -> register_pk_response::Result {
-        if rk.uuid.is_empty() || rk.pk.is_empty() {
+        if !(1..=MAX_DEVICE_UUID_LEN).contains(&rk.uuid.len())
+            || rk.pk.len() != sign::PUBLICKEYBYTES
+        {
             return register_pk_response::Result::INVALID_ID_FORMAT;
         }
         if rk.id.len() < 6 || rk.id.len() > MAX_PEER_ID_LEN {
@@ -808,7 +801,10 @@ impl RendezvousServer {
         connection: Option<&Connection>,
     ) -> register_pk_response::Result {
         let id = rk.id;
-        let ip = addr.ip().to_string();
+        // Keep the socket address for replies. A dual-stack UDP socket can
+        // receive the same IPv4 client as TCP under an IPv4-mapped address.
+        let client_ip = norm_ip(addr.ip());
+        let ip = client_ip.to_string();
         if !self.check_ip_blocker(&ip, &id).await {
             return TOO_FREQUENT;
         }
@@ -818,8 +814,9 @@ impl RendezvousServer {
             if peer.uuid.is_empty() {
                 (true, false)
             } else {
+                let ip_changed = !same_registered_ip(&peer.info.ip, client_ip);
                 if peer.uuid == rk.uuid {
-                    if peer.info.ip != ip && peer.pk != rk.pk {
+                    if ip_changed && peer.pk != rk.pk {
                         log::warn!(
                             "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
                             id,
@@ -837,7 +834,6 @@ impl RendezvousServer {
                     drop(peer);
                     return UUID_MISMATCH;
                 }
-                let ip_changed = peer.info.ip != ip;
                 (
                     peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
                     ip_changed,
@@ -872,7 +868,6 @@ impl RendezvousServer {
                 );
             }
         }
-        policy::note_registration(&id, addr.ip());
         if changed {
             let result = self
                 .pm
@@ -900,6 +895,7 @@ impl RendezvousServer {
             peer.socket_addr = addr;
             peer.last_reg_time = Instant::now();
         }
+        policy::note_registration(&id, addr.ip());
         register_pk_response::Result::OK
     }
 
@@ -1072,24 +1068,16 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
-            let ip = socket_addr.ip();
-            let ip_change = if old.socket_addr.port() != 0 {
-                ip != old.socket_addr.ip()
-            } else {
-                ip.to_string() != old.info.ip
-            } && !ip.is_loopback();
-            let request_pk = old.pk.is_empty() || ip_change;
+            let ip = norm_ip(socket_addr.ip());
+            let ip_change = old.socket_addr.port() != 0 && ip != norm_ip(old.socket_addr.ip());
+            let request_pk = ip_change || !can_refresh_udp(&old);
             if !request_pk {
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
                 policy::note_registration(&id, ip);
             }
             let ip_change = if ip_change && old.reg_pk.0 <= 2 {
-                Some(if old.socket_addr.port() == 0 {
-                    old.info.ip.clone()
-                } else {
-                    old.socket_addr.to_string()
-                })
+                Some(old.socket_addr.to_string())
             } else {
                 None
             };
@@ -2295,7 +2283,7 @@ impl RendezvousServer {
     }
 
     #[inline]
-    fn get_server_sk(key: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
+    fn get_server_sk(key: &str, db: &str) -> ResultType<(String, Option<sign::SecretKey>)> {
         let mut out_sk = None;
         let mut key = key.to_owned();
         if let Ok(sk) = base64::decode(&key) {
@@ -2309,7 +2297,7 @@ impl RendezvousServer {
         }
 
         if key.is_empty() || key == "-" || key == "_" {
-            let (pk, sk) = crate::common::gen_sk(0)?;
+            let (pk, sk) = crate::common::gen_sk_for_db(0, db)?;
             out_sk = sk;
             if !key.is_empty() {
                 key = pk;
@@ -2400,14 +2388,14 @@ impl SelfTest {
         match res {
             Ok(()) => {
                 if self.failing {
-                    log::info!("hbbs self-test: sending to {addr} works again");
+                    log::info!("idesk-hbbs self-test: sending to {addr} works again");
                     self.failing = false;
                 }
             }
             Err(err) if !self.answered => return Err(err),
             Err(err) => {
                 if !self.failing {
-                    log::warn!("hbbs self-test: send to {addr} failed, retrying: {err}");
+                    log::warn!("idesk-hbbs self-test: send to {addr} failed, retrying: {err}");
                     self.failing = true;
                 }
                 self.last_answer = Instant::now();
@@ -2451,7 +2439,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
                   if !state.answered {
                       bail!("Timeout of test_hbbs");
                   }
-                  log::error!("hbbs stopped answering its UDP self-test on {addr}; exiting to be restarted");
+                  log::error!("idesk-hbbs stopped answering its UDP self-test on {addr}; exiting to be restarted");
                   std::process::exit(1);
               }
               let res = udp_send(&mut socket, &msg_out, addr).await;
@@ -2497,6 +2485,17 @@ async fn udp_send(
         }
         socket => socket.send(msg, addr).await,
     }
+}
+
+/// Older peer databases can store either form of the same IPv4 address.
+fn same_registered_ip(stored: &str, client: IpAddr) -> bool {
+    stored.parse::<IpAddr>().ok().map(norm_ip) == Some(norm_ip(client))
+}
+
+/// A heartbeat may refresh a live UDP registration. A database lookup or a
+/// stream registration alone never establishes the sender of a UDP packet.
+fn can_refresh_udp(peer: &Peer) -> bool {
+    peer.udp_online() && peer.pk.len() == sign::PUBLICKEYBYTES
 }
 
 /// Whether a datagram's source can be answered: a port, and a unicast address.
@@ -2839,6 +2838,32 @@ mod key_exchange_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_and_plain_ips_match_existing_registrations() {
+        let plain = "192.0.2.3".parse().unwrap();
+        let mapped = "::ffff:192.0.2.3".parse().unwrap();
+        assert!(same_registered_ip("192.0.2.3", mapped));
+        assert!(same_registered_ip("::ffff:c000:203", plain));
+        assert!(!same_registered_ip("192.0.2.4", mapped));
+        assert!(!same_registered_ip("2001:db8::1", plain));
+        assert!(!same_registered_ip("", plain));
+    }
+
+    #[test]
+    fn cold_and_expired_udp_entries_require_registration() {
+        let mut peer = Peer::default();
+        peer.info.ip = "192.0.2.3".to_owned();
+        peer.pk = vec![7; sign::PUBLICKEYBYTES].into();
+        peer.last_reg_time = Instant::now();
+        assert!(!can_refresh_udp(&peer));
+        peer.socket_addr = "192.0.2.3:21116".parse().unwrap();
+        assert!(can_refresh_udp(&peer));
+        if let Some(expired) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            peer.last_reg_time = expired;
+            assert!(!can_refresh_udp(&peer));
+        }
+    }
 
     #[test]
     fn relay_uuid_validation() {

@@ -67,7 +67,7 @@ impl Server {
     async fn start_with(proxies: &str, args: &[&str], envs: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let port = free_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+        let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
             .current_dir(dir.path())
             .args([
                 "-p",
@@ -499,7 +499,7 @@ async fn persistence_failure_returns_server_error_without_claiming_identity() {
 async fn relay_preserves_messages_for_native_ws_and_mixed_pairs() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbr"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir.path())
         .args(["-p", &port.to_string(), "-k", "relay-test-key"])
         .env("RUST_LOG", "info")
@@ -664,6 +664,40 @@ async fn udp_exchange(udp: &UdpSocket, port: u16, msg: RendezvousMessage) -> Opt
     }
 }
 
+#[tokio::test]
+async fn registration_bounds_binary_fields_before_claiming_the_id() {
+    let server = Server::start().await;
+    let mut ws = server.ws().await;
+    let id = "123456799";
+    for (uuid_len, pk_len) in [(129, 32), (32, 31), (32, 33)] {
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_pk(RegisterPk {
+            id: id.to_owned(),
+            uuid: vec![0; uuid_len].into(),
+            pk: vec![7; pk_len].into(),
+            ..Default::default()
+        });
+        send(&mut ws, msg).await;
+        assert_eq!(
+            recv(&mut ws).await.register_pk_response().result.enum_value(),
+            Ok(register_pk_response::Result::INVALID_ID_FORMAT)
+        );
+    }
+    send(&mut ws, registration(id, &[1; 128])).await;
+    assert_eq!(
+        recv(&mut ws).await.register_pk_response().result.enum_value(),
+        Ok(register_pk_response::Result::OK)
+    );
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let reply = udp_exchange(&udp, server.port, registration(id, &[1; 129]))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.register_pk_response().result.enum_value(),
+        Ok(register_pk_response::Result::INVALID_ID_FORMAT)
+    );
+}
+
 /// Peer IDs over 253 bytes are refused on every path an ID comes in by
 /// (issue #5): RegisterPk over WebSocket and UDP, RegisterPeer over UDP and
 /// punch hole requests.
@@ -678,7 +712,12 @@ async fn ids_over_253_bytes_are_refused() {
         recv(&mut ws).await.register_pk_response().result.enum_value(),
         Ok(register_pk_response::Result::UUID_MISMATCH)
     );
-    register(&mut ws, &longest).await;
+    // Keep the boundary-length ID independent from the binary device UUID.
+    send(&mut ws, registration(&longest, &[1; 32])).await;
+    assert_eq!(
+        recv(&mut ws).await.register_pk_response().result.enum_value(),
+        Ok(register_pk_response::Result::OK)
+    );
 
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_reply = |msg: RendezvousMessage| udp_exchange(&udp, server.port, msg);
@@ -696,7 +735,10 @@ async fn ids_over_253_bytes_are_refused() {
         msg
     };
     assert!(udp_reply(register_peer(&too_long)).await.is_none());
-    assert!(udp_reply(register_peer(&longest)).await.unwrap().has_register_peer_response());
+    // An active stream alone does not authenticate a UDP heartbeat.
+    let response = udp_reply(register_peer(&longest)).await.unwrap();
+    assert!(response.has_register_peer_response());
+    assert!(response.register_peer_response().request_pk);
 
     let mut initiator = server.ws().await;
     send(&mut initiator, punch(&too_long, &server.key)).await;

@@ -1,60 +1,44 @@
-# CortenDesk Server
+<img src="docs/logo.svg" width="88" height="88" alt="iDesk">
 
-**The ID and relay server of [CortenDesk](https://cortendesk.com)**, the free,
-open-source web console for RustDesk: devices, users, address books, device
-policies, audit logs, single sign-on and a browser client, in one Docker
-container.
+# iDesk Server
 
-> **Running CortenDesk? You already have this.** The CortenDesk Docker image
-> ships CortenDesk Server next to the console, so one container is the whole
-> deployment. [Install CortenDesk](https://cortendesk.com/install) ·
-> [Console repository](https://github.com/marcpope/cortendesk) ·
-> [Documentation](https://github.com/marcpope/cortendesk/wiki)
+iDesk Server handles device registration, connection setup and relaying for
+iDesk. It can run on its own or inside iDesk Web, which adds the console,
+API, address books, access policies, audit logs and browser client.
+The all-in-one image (`oemoss/idesk`) includes the server by default.
 
-On its own, CortenDesk Server is a drop-in replacement for
-[rustdesk-server](https://github.com/rustdesk/rustdesk-server): the same `hbbs`
-(ID/rendezvous) and `hbbr` (relay), forked from upstream release 1.1.17, with
-bug fixes and the features RustDesk clients and the CortenDesk console need.
-Same binaries, same ports, same command-line flags, same data files. Point your
-existing compose file at these images and nothing else changes. See
-[CortenDesk Server vs rustdesk-server](https://cortendesk.com/cortendesk-server).
+| Program | Role | Legacy path in the server image |
+|---|---|---|
+| `idesk-hbbs` | ID registration and rendezvous | `/usr/bin/hbbs` |
+| `idesk-hbbr` | Relay | `/usr/bin/hbbr` |
+| `idesk-utils` | Key management and connection diagnostics | `/usr/bin/cortendesk-utils` |
+
+The standalone image keeps the three legacy paths available for older
+deployment scripts and Web images that copy the binaries. Use the new names
+for fresh installations. Check the [upgrade steps](#upgrading-an-existing-server)
+before changing an existing deployment.
+
+This fork builds on [CortenDesk Server 1.5.1](https://github.com/marcpope/cortendesk-server/tree/v1.5.1)
+and [rustdesk-server](https://github.com/rustdesk/rustdesk-server). It retains
+the ID and relay protocol used by RustDesk clients. Clients connecting to the
+same service need the matching public key and permission to connect.
 
 ## Why this fork exists
 
-RustDesk clients from 1.4.1 onwards encrypt their signalling channel whenever
-they are signed in to an API server, because the access token travels over it.
-The client opens that exchange by waiting for the server to send it a signed
-key. The open-source `hbbs` has no code to send one, so the client waits, times
-out after 18 seconds, and reports:
+Signed-in RustDesk clients from 1.4.1 send their API token over an encrypted
+signalling channel. A client waiting for a signed key from a server without
+that exchange can time out with `Failed to secure tcp: deadline has elapsed`.
 
-```
-Failed to secure tcp: deadline has elapsed
-```
-
-Every connection *from* a signed-in client fails this way — address book,
-recents, or a manually typed ID, direct or relayed. Sign out and the same client
-connects immediately, because a signed-out client has no token and skips the
-exchange. That is the whole difference, and it makes the address book — the
-reason to sign in at all — unusable.
-
-This fork implements the server side of that exchange. A signed-in client
-negotiates an encrypted channel and connects normally, with no client-side
-workarounds and no settings to change.
-
-Clients that do not encrypt signalling are unaffected: the offer is sent, they
-skip past it (RustDesk clients have ignored unsolicited key-exchange frames
-since 1.2.0), and the connection carries on in plain text exactly as before.
+`idesk-hbbs` implements the server side of the exchange. Older clients that
+skip the offer can still use the original signalling path.
 
 ## What is different from upstream
 
-- `hbbs` completes the signalling key exchange on plain TCP connections, and
-  encrypts the rest of the connection once it has. Requires a server key pair,
-  which is the default (`-k _`, or the generated `id_ed25519`); with no key
-  there is nothing to sign the offer with, so nothing is offered.
-- Clients never run this exchange against the relay (`hbbr`).
-- WebSocket connections are untouched. Clients skip the exchange there because
-  the transport handles encryption, so offering it would only confuse them.
-- WebRTC signalling for RustDesk 1.5 clients: `hbbs` passes the WebRTC offer,
+- `idesk-hbbs` signs the signalling offer with its server key and encrypts
+  the TCP connection once the key exchange completes.
+- Clients never run this exchange against the relay (`idesk-hbbr`).
+- WebSocket clients skip this exchange. Use a TLS reverse proxy for WSS.
+- WebRTC signalling for RustDesk 1.5 clients: `idesk-hbbs` passes the WebRTC offer,
   answer and ICE candidates between the two machines, so a client with
   `enable-webrtc` on can connect over WebRTC. Upstream `hbbs` drops them and
   those clients fall back to their other transports. Only on encrypted
@@ -69,10 +53,9 @@ since 1.2.0), and the connection carries on in plain text exactly as before.
   1.4.0). `UDP_PUNCH=N` / `IPV6_PUNCH=N` turn them off.
 - Client addresses on the WebSocket ports come from `X-Forwarded-For` only
   when a proxy listed in `TRUSTED_PROXIES` sends it (since 1.3.0).
-- For the CortenDesk console: device policy (refuse devices the console has
-  not approved, and devices marked incoming-only; off unless configured, see
-  below), a tag on each connection request with the path it took (LAN, hole
-  punch, WebRTC, relay), relay session reports, and `release-id` to free an ID.
+- The iDesk console can set device policies, identify the connection path
+  (LAN, hole punch, WebRTC or relay) and collect relay session reports.
+  The `release-id` command lets an administrator free a device ID.
 - Fixes from the upstream backlog: relay legs that arrive together are paired,
   stuck relay writes time out, one failed UDP reply no longer rebuilds the
   socket, message size caps before sign-in, idle peers pruned from memory, key
@@ -87,93 +70,139 @@ Full detail, with dates, is in [CHANGES.md](CHANGES.md).
 
 ## Running it
 
+Set `IDESK_SERVER_TAG` to a published [Docker Hub tag](https://hub.docker.com/r/oemoss/idesk-server/tags)
+that includes the iDesk binary names. Replace `relay.example.com` with the
+address your clients can reach. Both containers must see the same data.
+
 ```yaml
 services:
   hbbs:
-    image: ghcr.io/marcpope/cortendesk-server:1
-    command: hbbs -r relay.example.com:21117
+    image: oemoss/idesk-server:${IDESK_SERVER_TAG:?Set IDESK_SERVER_TAG}
+    command: idesk-hbbs -k _ -r relay.example.com:21117
     ports: ["21115:21115", "21116:21116", "21116:21116/udp"]
     volumes: ["./data:/root"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /root/id_ed25519 && test -s /root/id_ed25519.pub"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: unless-stopped
 
   hbbr:
-    image: ghcr.io/marcpope/cortendesk-server:1
-    command: hbbr
+    image: oemoss/idesk-server:${IDESK_SERVER_TAG:?Set IDESK_SERVER_TAG}
+    command: idesk-hbbr -k _
     ports: ["21117:21117"]
     volumes: ["./data:/root"]
+    depends_on:
+      hbbs:
+        condition: service_healthy
     restart: unless-stopped
 ```
 
-Leave 21118/21119 (WebSocket) unpublished unless you have RustDesk clients in
+For a new installation, run `docker compose up -d`. Compose starts the ID
+server first and waits for both key files before starting the relay.
+Give clients only the public key from `./data/id_ed25519.pub`.
+
+Leave 21118/21119 (WebSocket) unpublished unless you have clients in
 WebSocket mode. Then put them behind a reverse proxy that sets
 `X-Forwarded-For`, and list the proxy's address in `TRUSTED_PROXIES` on both
-`hbbs` and `hbbr`. Only a listed proxy's `X-Forwarded-For` is used;
-`X-Real-IP` is never read. Without `TRUSTED_PROXIES` every WebSocket client
-looks like the proxy to rate limits and the device policy. See
+`idesk-hbbs` and `idesk-hbbr`. The servers ignore `X-Real-IP`. Without
+`TRUSTED_PROXIES` every WebSocket client looks like the proxy to rate
+limits and the device policy. See
 [WebSocket desktop clients](#websocket-desktop-clients).
 
-Also published to `docker.io/marcpope/cortendesk-server`. Static `linux/amd64`
-and `linux/arm64` binaries are attached to each
-[release](https://github.com/marcpope/cortendesk-server/releases), with
-`cortendesk-server-vX.Y.Z-src.tar.gz`, the complete source including the
-`libs/hbb_common` submodule. GitHub's own "Source code" archives leave the
-submodule out and do not build.
+Use `idesk-utils doctor host` to check the three standard TCP ports.
+Use `idesk-utils doctor host:port` or `idesk-utils doctor [IPv6]:port`
+for a single endpoint. A missing reverse DNS record is informational.
 
-### Coming from rustdesk-server
+### Standalone systemd service account
 
-Stop the containers, change the image, start them again. Keep the same `./data`
-volume: the key pair (`id_ed25519`, `id_ed25519.pub`) and the peer database
-(`db_v2.sqlite3`) are read as-is, so device IDs and keys survive and clients need
-no reconfiguration.
+Install `systemd/idesk-server.conf` in `/etc/sysusers.d/` and run
+`systemd-sysusers /etc/sysusers.d/idesk-server.conf` before enabling the
+units. Both daemons run as `idesk-server`. Check that this account can read
+the original key and write its data, external database and log directories.
+Keep the private key at mode 0600. On upgrades, follow the migration steps
+below before starting either service. The relay requires the ID server and
+waits for its key pair at first start.
 
-Going back is the same move in reverse — nothing in the data directory changes
-format. Signed-in clients simply stop connecting again.
+### Upgrading an existing server
+
+**Keep the server identity and peer database together.** A new empty working
+directory can generate a different key pair. If a key, database or mount is
+missing, stop and locate the original before starting either service.
+
+1. Record the current image digest or binary version, working directory,
+   public key fingerprint, service options and any external `DB_URL`. Stop
+   both services. Back up the complete data directory and any external
+   database and configuration, preserving ownership and permissions.
+2. For standalone Docker, mount the same volume at `/root` in both containers.
+   For systemd, the new units `idesk-hbbs` and `idesk-hbbr` use
+   `/var/lib/idesk-server` and log to `/var/log/idesk-server`. Keep the old
+   `/var/lib/rustdesk-server` mounted at the new data path or copy its entire
+   contents there while stopped. Include hidden files. Disable the old units
+   before enabling replacements. For the all-in-one Web image, keep its
+   existing `/data` volume and follow the Web upgrade instructions.
+3. Confirm that `id_ed25519`, `id_ed25519.pub`, `db_v2.sqlite3` (or the
+   configured database), any `.env` and `policy_snapshot.json` still refer
+   to the same installation. Preserve the console link secret and proxy
+   settings. Keep private files out of source control and logs.
+   The supplied units and Compose commands pass `-k _` to both processes.
+   If the old installation supplied its identity only through `KEY`, keep
+   the original launch settings until you can provision the matching key
+   files offline. Verify the public key before retiring the old setting.
+   An explicit file key flag conflicts with a non-empty custom `KEY`.
+   A completely empty mount still looks like a fresh installation.
+4. Start the ID server, compare its public key fingerprint with the saved
+   one, then start the relay. Check existing device IDs, policy enforcement,
+   direct connections and a forced relay session. To roll back, stop both
+   services and restore the previous binaries or image, configuration and
+   matching data snapshot together.
 
 ## Configuration
 
-Flags, environment variables and `.env` / `--config` files work as they do
-upstream; `hbbs --help` and `hbbr --help` list the flags. Since 1.1.1 both
-servers take `-b` / `BIND` to listen on one local IPv4 or IPv6 address instead
-of all interfaces. Every option is in
-[docs/environment-variables.md](docs/environment-variables.md).
+`idesk-hbbs --help` and `idesk-hbbr --help` list the flags. Both services
+accept `-b` / `BIND` to listen on a local IPv4 or IPv6 address. See
+[configuration and environment variables](docs/environment-variables.md)
+for options and precedence.
 
-Releasing an ID: when a reinstalled machine cannot take back its ID, send
-`release-id <id>` to `hbbs`'s loopback admin console (`PORT-1`, 21115 by
+When a reinstalled machine cannot take back its ID, send
+`release-id <id>` to the `idesk-hbbs` loopback console (`PORT-1`, 21115 by
 default), for example `printf 'release-id 123456789' | nc 127.0.0.1 21115`.
 See [Runtime console](docs/environment-variables.md#runtime-console) for the
 replies.
 
-UDP hole punching and IPv6 peer-to-peer (since 1.4.0): a RustDesk 1.5
-controller with `enable-udp-punch` or `enable-ipv6-punch` set to `Y` can
+A RustDesk 1.5 controller with `enable-udp-punch` or `enable-ipv6-punch` set to `Y` can
 connect directly over UDP or IPv6 instead of the relay. Both need UDP 21116
-reachable on `hbbs`. Off with `UDP_PUNCH=N` / `IPV6_PUNCH=N`. Older clients
+reachable on `idesk-hbbs`. Off with `UDP_PUNCH=N` / `IPV6_PUNCH=N`. Older clients
 are served as before.
 
-Many machines behind one public IP: `hbbs` lets one IP register 300 distinct
-IDs a day and 30 registrations in a row, after which new machines from it stay
-offline ("ID does not exist"). Since 1.4.0 both are settings:
+By default, `idesk-hbbs` allows 300 distinct IDs per public IP per day and
+30 registrations in a row. New machines above the limit can appear offline.
+For sites with many devices behind one address, review
 `MAX_NEW_IDS_PER_IP` / `--max-new-ids-per-ip` and
 `MAX_REGISTER_BURST_PER_IP` / `--max-register-burst-per-ip`.
 
-## Device policy from a CortenDesk console
+## Device policy from iDesk Web
 
-Since 1.1.0 `hbbs` can enforce the device policy set in a
-[CortenDesk](https://github.com/marcpope/cortendesk) console. The CortenDesk
-image runs this server inside it and wires this up on its own. For a separate
-`hbbs`, set on the `hbbs` container:
+The all-in-one image connects the embedded services to the console. For a
+standalone deployment, set the URL and shared secret on `idesk-hbbs` for
+device policy and on `idesk-hbbr` for relay session reports. Omit both
+settings to disable the link. Supplying only one prevents startup.
 
 | Variable | Meaning |
 |---|---|
-| `CORTENDESK_CONSOLE_URL` | Base URL of the console as `hbbs` reaches it, e.g. `https://desk.example.com` |
-| `CORTENDESK_SERVER_SECRET` | Shared secret. Same value as `CORTENDESK_SERVER_SECRET` on the console |
-| `CORTENDESK_POLICY_INTERVAL` | Seconds between policy fetches. Default `5`, range 1 to 300 |
+| `IDESK_CONSOLE_URL` | Console base URL reachable from the service, e.g. `https://desk.example.com` |
+| `IDESK_SERVER_SECRET` | The same secret configured on the console |
+| `IDESK_POLICY_INTERVAL` | Seconds between policy requests by `idesk-hbbs`, default `5`, range 1 to 300 |
+| `IDESK_POLICY_FAIL_CLOSED` | Set to `Y` for approved-only deployments. Standalone default is `N`. Requires the console link when enabled. |
 
-Both of the first two must be set, or the link stays off and `hbbs` behaves as
-1.0.0. `hbbr` needs nothing.
+Older `CORTENDESK_*` names remain supported. See
+[console settings](docs/environment-variables.md#console-settings) before
+switching names.
 
-What it does:
+### How policy works
 
-- Pulls the policy from `GET /api/server/policy` every interval and enforces
+- `idesk-hbbs` pulls the policy from `GET /api/server/policy` every interval and enforces
   it from memory. Unchanged policy is a 304.
 - In approved-only mode, a device the console has not approved cannot start a
   session and cannot be reached. It still registers, so it shows up in the
@@ -183,28 +212,35 @@ What it does:
 - Refused clients see why: "This device is not approved on this server...",
   "This device is set to incoming only...", or "The remote device is not
   approved on this server."
-- Posts the LAN address a device reports during connection setup to
+- `idesk-hbbs` posts the LAN address reported during setup to
   `POST /api/server/local-addrs`, so the console can show it.
 
-The console is the source of truth. If it is unreachable, `hbbs` keeps the
-last policy it got, and keeps it across restarts in `policy_snapshot.json`.
-With no policy at all, on a first start with the console down, every device is
-allowed and the log says so. This is deliberate: failing closed would stop
-every session on the server whenever the console is down.
+The console is the source of truth. During an outage `idesk-hbbs` keeps the
+last valid policy in memory and uses `policy_snapshot.json` across restarts.
+If saving fails, it retries the latest snapshot on subsequent polling cycles
+even when the console is unreachable or the policy is unchanged. Check the
+log and fix storage problems before restarting.
 
-### How `hbbs` knows who is asking
+For approved-only deployments set `IDESK_POLICY_FAIL_CLOSED=Y`. On startup,
+only a valid approved-only cache permits sessions while the console is down.
+Without one, devices can register but the ID server refuses new session
+requests until the first valid policy arrives. A live console can switch
+back to open mode. With the default `N`, a cold start without any usable
+cache allows sessions until the console answers.
 
-A connection request names the device to reach, not the device asking. `hbbs`
-identifies the sender by, in order:
+### How `idesk-hbbs` knows who is asking
+
+A connection request names the target device. `idesk-hbbs` identifies the
+sender in the following order.
 
 1. a ticket signed with the shared secret, which the console's web client sends.
    A share link's ticket (`cdw2`, since 1.5.0) names one device and admits
-   requests to that device only;
-2. the console access token a signed-in RustDesk client sends;
+   requests to that device only.
+2. the console access token a signed-in client sends.
 3. its IP address, matched against devices that registered from that address
    in the last 30 seconds, not counting the target. On WebSocket through a
-   proxy listed in `TRUSTED_PROXIES`, that is the address the proxy names; the
-   same address is recorded when a device registers over WebSocket.
+   proxy listed in `TRUSTED_PROXIES`, the server records the address reported by
+   the proxy at registration.
 
 Signed-in clients are identified exactly. The IP match is weak: behind a
 shared NAT, or a proxy that rewrites source addresses (Docker's userland
@@ -218,10 +254,10 @@ incoming-only devices, which is best effort for signed-out clients.
 
 - Sessions already running are not cut. A device that loses approval cannot
   start or receive new ones after the next fetch.
-- `hbbr` does not see the policy. It pairs two connections that present the
+- `idesk-hbbr` does not see the policy. It pairs two connections that present the
   same uuid and the server key. Stock clients only learn that uuid through
-  `hbbs`, so the policy covers them; modified clients that agree on a uuid some
-  other way can still use the relay.
+  `idesk-hbbs`. Modified clients that agree on a UUID some other way
+  can still use the relay.
 
 ## WebSocket desktop clients
 
@@ -231,7 +267,7 @@ their registration with `NOT_SUPPORT`, so they never show as online. The same
 registration over plain TCP serves clients that use a proxy or have
 `disable-udp` set. Contributed by vk2amv.
 
-On the client:
+### Client settings
 
 - `allow-websocket` = `Y` (Settings → Network → Use WebSocket).
 - ID server and relay server as a hostname, not an IP address. With a
@@ -242,41 +278,44 @@ On the client:
   server is https. With `http://` it uses `ws://` on port 80.
 - The key as usual.
 
-On the server:
+### Server settings
 
 - A reverse proxy with TLS on port 443:
-  - `/ws/id` to `hbbs` port 21118, `/ws/relay` to `hbbr` port 21119;
+  - `/ws/id` to `idesk-hbbs` port 21118, `/ws/relay` to `idesk-hbbr` port 21119;
   - HTTP/1.1 with the `Upgrade` and `Connection` headers passed on;
   - a read timeout of at least 120 seconds;
   - `X-Forwarded-For` set to the address the client connected from, replacing
     what the client sent (nginx: `proxy_set_header X-Forwarded-For
     $remote_addr;`). Appending also works, since the servers read it from the
     right. `X-Real-IP` is not used.
-- `TRUSTED_PROXIES` on both `hbbs` and `hbbr`: the address the proxy connects
+- `TRUSTED_PROXIES` on both `idesk-hbbs` and `idesk-hbbr`: the address the proxy connects
   from, e.g. `127.0.0.1/32` when it runs on the same host or in the same
   container. The default is empty: no proxy is trusted, the header is ignored,
   and every WebSocket client looks like the proxy to rate limits and the
   device policy.
 - Ports 21115 to 21117 can stay closed to these clients.
 
-How a registration lives: the client registers once per connection. `hbbs`
+The client registers once per connection. `idesk-hbbs`
 answers with `keep_alive` 20 seconds, sends an empty heartbeat every 10
 seconds, and drops a connection silent for 30. The newest registration of an
 ID wins. Sessions to or from a WebSocket client go through the relay.
 
-## Building
+## Building and releases
 
-```bash
-git clone --recurse-submodules https://github.com/marcpope/cortendesk-server.git
-cd cortendesk-server
-cargo build --release
-```
+The [Docker image](.github/workflows/docker-release.yml) workflow tests
+the workspace, cross-compiles the `idesk-server` Cargo package and builds the
+`oemoss/idesk-server` image for `linux/amd64` and `linux/arm64`. Select
+`validate_only` on a manual run to check the build without Docker Hub login
+or publication. Manual runs on `test` replace only `oemoss/idesk-server:test`.
+On `main`, a manual run publishes `latest` and the full `X.Y.Z` version
+from `Cargo.toml` or the version input. A stable release uses its version
+tag instead. Other refs and prereleases do not publish Docker images.
 
-`hbbs`, `hbbr` and `cortendesk-utils` land in `target/release`.
+Publish Server before building the matching Web image. Web resolves the
+Server tag once and uses the same multi-platform digest throughout its build.
 
-```bash
-cargo test          # end-to-end tests of the handshake and the device policy
-```
+Publishing a release also uploads the Linux binaries and the corresponding
+source archive, `idesk-server-<tag>-src.tar.gz`, including `libs/hbb_common`.
 
 ## Licence
 
@@ -284,6 +323,5 @@ AGPL-3.0-only, inherited from rustdesk-server. See [LICENSE](LICENSE) and
 [NOTICE](NOTICE).
 
 RustDesk is a trademark of its owners. This project is not affiliated with,
-endorsed by, or supported by the RustDesk project. Do not report problems with
-these builds to them — [open an issue
-here](https://github.com/marcpope/cortendesk-server/issues).
+endorsed by, or supported by the RustDesk project. Report problems with
+these builds to the iDesk Server maintainers.

@@ -61,7 +61,7 @@ fn start_hbbs(dir: &std::path::Path, port: i32) -> (Option<Hbbs>, sign::PublicKe
 }
 
 fn spawn_hbbs(dir: &std::path::Path, port: i32) -> (Hbbs, sign::PublicKey, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", "_"])
         // The startup self-test would keep a UDP conversation going with itself

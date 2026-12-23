@@ -61,7 +61,7 @@ fn free_port() -> u16 {
 async fn start(envs: &[(&str, &str)]) -> Hbbs {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir.path())
         .args(["-p", &port.to_string(), "-k", "_"])
         .env("TEST_HBBS", "no")

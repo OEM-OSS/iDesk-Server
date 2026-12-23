@@ -46,6 +46,11 @@ const PORT_OUTAGE: i32 = 31196;
 const PORT_LAN: i32 = 31206;
 const PORT_LAN_WS: i32 = 31216;
 const PORT_WS_PROXY: i32 = 31226;
+const PORT_CONFIG: i32 = 31336;
+const PORT_EMPTY_CONFIG: i32 = 31356;
+const PORT_STRICT: i32 = 31366;
+const PORT_RETRY: i32 = 31376;
+const PORT_COLD: i32 = 31386;
 
 const SECRET: &str = "test-link-secret";
 
@@ -70,6 +75,8 @@ type Shared = Arc<Mutex<Console>>;
 fn authorized(headers: &HeaderMap) -> bool {
     headers.get("authorization").and_then(|v| v.to_str().ok())
         == Some(&format!("Bearer {SECRET}"))
+        && headers.get("user-agent").and_then(|v| v.to_str().ok())
+            == Some(concat!("idesk-server/", env!("CARGO_PKG_VERSION")))
 }
 
 async fn policy(Extension(st): Extension<Shared>, headers: HeaderMap) -> (StatusCode, HeaderMap, String) {
@@ -142,26 +149,39 @@ fn spawn_hbbs(dir: &std::path::Path, port: i32, console: Option<&str>) -> (Hbbs,
     spawn_hbbs_env(dir, port, console, &[])
 }
 
+fn hbbs_command(dir: &std::path::Path, port: i32) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"));
+    cmd.current_dir(dir)
+        .args(["-p", &port.to_string(), "-k", "_"])
+        .env("TEST_HBBS", "no")
+        .env_remove("IDESK_CONSOLE_URL")
+        .env_remove("IDESK_SERVER_SECRET")
+        .env_remove("IDESK_POLICY_INTERVAL")
+        .env_remove("IDESK_POLICY_FAIL_CLOSED")
+        .env_remove("CORTENDESK_CONSOLE_URL")
+        .env_remove("CORTENDESK_SERVER_SECRET")
+        .env_remove("CORTENDESK_POLICY_INTERVAL");
+    cmd
+}
+
 fn spawn_hbbs_env(
     dir: &std::path::Path,
     port: i32,
     console: Option<&str>,
     env: &[(&str, &str)],
 ) -> (Hbbs, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hbbs"));
+    let mut cmd = hbbs_command(dir, port);
     cmd.envs(env.iter().copied());
-    cmd.current_dir(dir)
-        .args(["-p", &port.to_string(), "-k", "_"])
-        .env("TEST_HBBS", "no")
-        .env_remove("CORTENDESK_CONSOLE_URL")
-        .env_remove("CORTENDESK_SERVER_SECRET")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
     if let Some(url) = console {
-        cmd.env("CORTENDESK_CONSOLE_URL", url)
-            .env("CORTENDESK_SERVER_SECRET", SECRET)
-            .env("CORTENDESK_POLICY_INTERVAL", "1");
+        cmd.env("IDESK_CONSOLE_URL", url)
+            .env("IDESK_SERVER_SECRET", SECRET)
+            .env("IDESK_POLICY_INTERVAL", "1");
     }
+    launch_hbbs(cmd)
+}
+
+fn launch_hbbs(mut cmd: Command) -> (Hbbs, String) {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().expect("hbbs starts");
     let stdout = child.stdout.take().expect("stdout piped");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -381,6 +401,155 @@ fn ticket(expires_in: i64) -> String {
 
 // ---- tests ------------------------------------------------------------------
 
+#[tokio::test]
+async fn console_aliases_respect_the_priority_of_each_source() {
+    let (url, _console) = start_console(serde_json::json!({ "mode": "approved" }));
+    let dir = tempfile::tempdir().unwrap();
+    // Both files must win over the new environment names. The explicit file
+    // also overrides the working directory's secret.
+    std::fs::write(
+        dir.path().join(".env"),
+        format!("CORTENDESK_CONSOLE_URL={url}\nIDESK_SERVER_SECRET=overridden\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("settings.ini"),
+        format!("cortendesk-server-secret={SECRET}\nIDESK_SERVER_SECRET=\n"),
+    )
+    .unwrap();
+    let mut cmd = hbbs_command(dir.path(), PORT_CONFIG);
+    cmd.args(["-c", "settings.ini"])
+        .env("IDESK_CONSOLE_URL", "http://127.0.0.1:1")
+        .env("IDESK_SERVER_SECRET", "inherited");
+    let (_hbbs, _) = launch_hbbs(cmd);
+    wait_policy(PORT_CONFIG, "mode=approved").await;
+}
+
+#[test]
+fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".env");
+    let preflight = env!("CARGO_BIN_EXE_idesk-utils");
+    for program in [
+        preflight,
+        env!("CARGO_BIN_EXE_idesk-hbbs"),
+        env!("CARGO_BIN_EXE_idesk-hbbr"),
+    ] {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(dir.path())
+            .env("IDESK_MANAGED_SERVER", "1")
+            .env("IDESK_POLICY_FAIL_CLOSED", "Y")
+            .env("IDESK_CONSOLE_URL", "http://127.0.0.1:8080")
+            .env("IDESK_SERVER_SECRET", SECRET)
+            .env_remove("CORTENDESK_CONSOLE_URL")
+            .env_remove("CORTENDESK_SERVER_SECRET")
+            .env_remove("KEY");
+        if program == preflight {
+            cmd.arg("check-config");
+        } else {
+            // An invalid port prevents a long-running child if validation regresses.
+            cmd.args(["-p", "0", "-k", "_"]);
+        }
+        for (line, field) in [
+            ("db-url=previous.sqlite", "DB_URL"),
+            ("IDESK_POLICY_FAIL_CLOSED=off", "IDESK_POLICY_FAIL_CLOSED"),
+            ("CORTENDESK_CONSOLE_URL=http://previous.invalid", "IDESK_CONSOLE_URL"),
+            ("cortendesk-server-secret=previous-secret", "IDESK_SERVER_SECRET"),
+            ("IDESK_SERVER_SECRET=previous-secret", "IDESK_SERVER_SECRET"),
+            ("KEY=previous-key", "KEY"),
+        ] {
+            std::fs::write(&file, format!("IDESK_MANAGED_SERVER=0\n{line}\n")).unwrap();
+            let output = cmd.output().unwrap();
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(field), "{field} was not rejected by {program}");
+            for log in [&output.stdout, &output.stderr] {
+                let log = String::from_utf8_lossy(log);
+                assert!(!log.contains(SECRET) && !log.contains("previous"));
+            }
+        }
+        if program == preflight {
+            for db in ["", "db_v2.sqlite3", "./db_v2.sqlite3"] {
+                std::fs::write(
+                    &file,
+                    format!("DB_URL={db}\nCORTENDESK_CONSOLE_URL=http://127.0.0.1:8080/\n\
+                             IDESK_SERVER_SECRET=\nCORTENDESK_SERVER_SECRET={SECRET}\n\
+                             RELAY_SERVERS=relay.example.org\nSINGLE_BANDWIDTH=50\nKEY=_\n"),
+                )
+                .unwrap();
+                assert!(cmd.output().unwrap().status.success());
+            }
+            // The explicit Web marker is never taken from a standalone server file.
+            std::fs::write(&file, "IDESK_MANAGED_SERVER=1\nDB_URL=custom.sqlite\nKEY=custom\n").unwrap();
+            cmd.env_remove("IDESK_MANAGED_SERVER");
+            assert!(cmd.output().unwrap().status.success());
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn fail_closed_requires_a_valid_setting_and_console_link() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in ["Y", "unknown"] {
+        let output = hbbs_command(dir.path(), 1)
+            .env("IDESK_POLICY_FAIL_CLOSED", value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("IDESK_POLICY_FAIL_CLOSED"));
+    }
+}
+
+#[test]
+fn a_standalone_file_key_flag_cannot_hide_a_legacy_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = hbbs_command(dir.path(), 0)
+        .env("KEY", "old-deployment-key")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && error.contains("conflicts with KEY"));
+    assert!(!error.contains("old-deployment-key"));
+    assert!(!dir.path().join("id_ed25519").exists());
+}
+
+#[test]
+fn conflicting_or_incomplete_console_settings_stop_startup_without_logging_values() {
+    let dir = tempfile::tempdir().unwrap();
+    for conflict in [true, false] {
+        // Even if validation regresses, port 1 will stop startup immediately.
+        let mut cmd = hbbs_command(dir.path(), 1);
+        cmd.env("IDESK_SERVER_SECRET", SECRET);
+        if conflict {
+            cmd.env("CORTENDESK_SERVER_SECRET", "different-value")
+                .env("IDESK_CONSOLE_URL", "http://127.0.0.1:1");
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("IDESK_SERVER_SECRET"));
+        assert_eq!(error.contains("Conflicting aliases"), conflict);
+        for log in [&output.stdout, &output.stderr] {
+            let log = String::from_utf8_lossy(log);
+            assert!(!log.contains(SECRET) && !log.contains("different-value"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_console_placeholders_do_not_disable_an_inherited_policy() {
+    let (url, _console) = start_console(serde_json::json!({ "mode": "approved" }));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".env"),
+        "CORTENDESK_CONSOLE_URL=\nIDESK_SERVER_SECRET=\n",
+    )
+    .unwrap();
+    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_EMPTY_CONFIG, Some(&url));
+    wait_policy(PORT_EMPTY_CONFIG, "mode=approved").await;
+}
+
 /// No console link: hbbs behaves exactly as before, and anyone may connect.
 #[tokio::test]
 async fn without_a_console_link_nothing_changes() {
@@ -391,6 +560,82 @@ async fn without_a_console_link_nothing_changes() {
     let target = Peer::register(PORT_OPEN, "open-target").await;
     let mut conn = punch(PORT_OPEN, &key, &target.id, "").await;
     assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn cold_start_is_open_by_default_when_the_console_is_down() {
+    let (url, console) = start_console(serde_json::json!({"mode": "open"}));
+    console.lock().unwrap().fail = true;
+    let dir = tempfile::tempdir().unwrap();
+    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_COLD, Some(&url));
+    wait_policy(PORT_COLD, "every device allowed").await;
+    let target = Peer::register(PORT_COLD, "cold-target").await;
+    let mut conn = punch(PORT_COLD, &key, &target.id, "").await;
+    assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn strict_start_allows_registration_but_waits_for_a_valid_policy() {
+    let (url, console) = start_console(serde_json::json!({"mode": "approved"}));
+    console.lock().unwrap().fail = true;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "IDESK_POLICY_FAIL_CLOSED=\n").unwrap();
+    let (_hbbs, key) = spawn_hbbs_env(
+        dir.path(),
+        PORT_STRICT,
+        Some(&url),
+        &[("IDESK_POLICY_FAIL_CLOSED", "Y")],
+    );
+    wait_policy(PORT_STRICT, "new sessions blocked").await;
+    let target = Peer::register(PORT_STRICT, "strict-target").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, &ticket(60)).await;
+    assert_refused(&mut conn, "policy is unavailable", punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    let mut conn = request_relay(PORT_STRICT, &target.id, "").await;
+    assert_relay_refused(&mut conn, "policy is unavailable").await;
+    console.lock().unwrap().fail = false;
+    wait_policy(PORT_STRICT, "mode=approved").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, "").await;
+    assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    set_policy(&console, serde_json::json!({"mode": "open"}));
+    wait_policy(PORT_STRICT, "mode=open").await;
+    let mut conn = punch(PORT_STRICT, &key, &target.id, "").await;
+    assert_forwarded(&mut conn, &target).await;
+}
+
+#[tokio::test]
+async fn failed_cache_writes_retry_the_latest_policy_even_after_304_and_outage() {
+    let (url, console) = start_console(serde_json::json!({"mode": "open"}));
+    let dir = tempfile::tempdir().unwrap();
+    // Let hbbs initialize its identity first. A snapshot without a private
+    // key correctly triggers the existing-volume guard on a fresh start.
+    console.lock().unwrap().fail = true;
+    let (_hbbs, _) = spawn_hbbs(dir.path(), PORT_RETRY, Some(&url));
+    wait_policy(PORT_RETRY, "every device allowed").await;
+    // A directory at the file path prevents atomic replacement, even as root.
+    let path = dir.path().join("policy_snapshot.json");
+    std::fs::create_dir(&path).unwrap();
+    console.lock().unwrap().fail = false;
+    wait_policy(PORT_RETRY, "mode=open").await;
+    set_policy(&console, serde_json::json!({"mode": "approved", "allow": ["current"]}));
+    wait_policy(PORT_RETRY, "mode=approved allow=1").await;
+    let before = console.lock().unwrap().not_modified;
+    for _ in 0..100 {
+        if console.lock().unwrap().not_modified > before {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(console.lock().unwrap().not_modified > before);
+    console.lock().unwrap().fail = true;
+    std::fs::remove_dir(&path).unwrap();
+    for _ in 0..100 {
+        if let Ok(data) = std::fs::read_to_string(&path) {
+            assert_eq!(data, console.lock().unwrap().body);
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("policy cache did not recover after the write error");
 }
 
 /// Approved-only mode: a pending device is refused; approving it in the
@@ -534,7 +779,16 @@ async fn console_outage_keeps_the_last_policy() {
         "mode": "approved", "allow": ["out-target"], "incoming_only": [], "tokens": {}
     }));
     let dir = tempfile::tempdir().unwrap();
-    let (hbbs, key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    let (hbbs, key) = spawn_hbbs_env(
+        dir.path(),
+        PORT_OUTAGE,
+        None,
+        &[
+            ("CORTENDESK_CONSOLE_URL", &url),
+            ("CORTENDESK_SERVER_SECRET", SECRET),
+            ("CORTENDESK_POLICY_INTERVAL", "1"),
+        ],
+    );
     wait_policy(PORT_OUTAGE, "mode=approved").await;
     sleep(Duration::from_millis(2500)).await;
     assert!(console.lock().unwrap().not_modified > 0, "an unchanged policy answers 304");
@@ -546,10 +800,12 @@ async fn console_outage_keeps_the_last_policy() {
     let mut conn = punch(PORT_OUTAGE, &key, &target.id, "").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
 
-    // Restart with the console still down: the cached snapshot applies.
+    // Restart under the new names with the console down. Keep the same
+    // identity and enforce the snapshot written under the legacy names.
     drop(hbbs);
     sleep(Duration::from_millis(500)).await;
-    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    let (_hbbs, restarted_key) = spawn_hbbs(dir.path(), PORT_OUTAGE, Some(&url));
+    assert_eq!(restarted_key, key);
     wait_policy(PORT_OUTAGE, "mode=approved").await;
     let target = Peer::register(PORT_OUTAGE, "out-target").await;
     let mut conn = punch(PORT_OUTAGE, &key, &target.id, "").await;

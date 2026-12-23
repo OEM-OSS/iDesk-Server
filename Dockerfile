@@ -2,15 +2,20 @@
 # dropped in `bin/<target arch>/` — cross-compiling on the host is minutes,
 # building under emulation is the better part of an hour.
 #
-# Build one locally with:
-#   mkdir -p bin/amd64 && cp target/release/{hbbs,hbbr,cortendesk-utils} bin/amd64/
-#   docker build --build-arg TARGETARCH=amd64 -t cortendesk-server .
+# The release workflow packages the same three iDesk binaries for both targets.
 FROM alpine:3.20
+
+# The console link uses native roots. Alpine normally ships the CA bundle.
+RUN test -s /etc/ssl/certs/ca-certificates.crt || apk add --no-cache ca-certificates
 
 ARG TARGETARCH
 
-COPY bin/${TARGETARCH}/hbbs bin/${TARGETARCH}/hbbr bin/${TARGETARCH}/cortendesk-utils /usr/bin/
-RUN chmod +x /usr/bin/hbbs /usr/bin/hbbr /usr/bin/cortendesk-utils
+COPY bin/${TARGETARCH}/idesk-hbbs bin/${TARGETARCH}/idesk-hbbr bin/${TARGETARCH}/idesk-utils /usr/bin/
+# Old all-in-one images COPY only these three paths. Hard links remain
+# standalone executables even when the new paths are absent downstream.
+RUN cd /usr/bin && chmod +x idesk-hbbs idesk-hbbr idesk-utils \
+    && ln idesk-hbbs hbbs && ln idesk-hbbr hbbr && ln idesk-utils cortendesk-utils \
+    && idesk-hbbs --version && idesk-hbbr --version
 
 # hbbs keeps its key pair and peer database in the working directory. Upstream
 # used /root and every published compose file mounts a volume there, so moving
@@ -22,4 +27,4 @@ VOLUME /root
 # hbbr: 21117 relay, 21119 websocket.
 EXPOSE 21115 21116 21116/udp 21117 21118 21119
 
-CMD ["hbbs"]
+CMD ["idesk-hbbs"]

@@ -49,7 +49,7 @@ impl Drop for Hbbs {
 }
 
 fn spawn_hbbs(dir: &std::path::Path, port: i32) -> (Hbbs, sign::PublicKey, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hbbs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", "_"])
         .env("TEST_HBBS", "no")
