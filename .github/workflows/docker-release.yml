@@ -9,6 +9,17 @@ permissions:
   contents: write
 
 on:
+  # The old dispatch path on the default branch can call this revision.
+  workflow_call:
+    inputs:
+      validate_only:
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       version:

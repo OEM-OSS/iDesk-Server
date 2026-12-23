@@ -1,0 +1,31 @@
+# Temporary manual entry for test while main still registers release.yml.
+# Retire this file when docker-release.yml becomes the default-branch entry.
+name: Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      validate_only:
+        description: "Build without publishing"
+        type: boolean
+        default: false
+      # Accept the fields on the old main form. Neither changes the test tag.
+      version:
+        type: string
+        default: ""
+      push_latest:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  docker:
+    if: github.ref == 'refs/heads/test'
+    uses: ./.github/workflows/docker-release.yml
+    with:
+      validate_only: ${{ inputs.validate_only }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
