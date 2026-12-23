@@ -302,12 +302,17 @@ ID wins. Sessions to or from a WebSocket client go through the relay.
 
 ## Building and releases
 
-The [GitHub Actions release workflow](.github/workflows/release.yml) tests
+The [Docker image](.github/workflows/docker-release.yml) workflow tests
 the workspace, cross-compiles the `idesk-server` Cargo package and builds the
 `oemoss/idesk-server` image for `linux/amd64` and `linux/arm64`. Select
 `validate_only` on a manual run to check the build without Docker Hub login
-or publication. This option defaults to `false`. A normal manual run pushes
-the image even when rolling tags are disabled.
+or publication. Manual runs on `test` replace only `oemoss/idesk-server:test`.
+On `main`, a manual run publishes `latest` and the full `X.Y.Z` version
+from `Cargo.toml` or the version input. A stable release uses its version
+tag instead. Other refs and prereleases do not publish Docker images.
+
+Publish Server before building the matching Web image. Web resolves the
+Server tag once and uses the same multi-platform digest throughout its build.
 
 Publishing a release also uploads the Linux binaries and the corresponding
 source archive, `idesk-server-<tag>-src.tar.gz`, including `libs/hbb_common`.
