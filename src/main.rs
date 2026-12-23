@@ -28,11 +28,7 @@ fn main() -> ResultType<()> {
         , --max-register-burst-per-ip=[NUMBER(default=30)] 'Sets how many registrations one IP may send without a 60-second pause'
         -k, --key=[KEY] 'Only allow the client with the same key'",
     );
-    init_args(
-        &args,
-        "idesk-hbbs",
-        "iDesk Server — ID/rendezvous service for iDesk and RustDesk clients",
-    )?;
+    init_args(&args, "idesk-hbbs", "iDesk Server — ID/rendezvous service")?;
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
     validate_port(port, 3)?;
     let bind_addr = parse_bind_address(&get_arg("bind"))?;
