@@ -205,24 +205,9 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
-const MAX_RELAY_UUID_LEN: usize = 128;
 // Native clients send a binary device identifier or a legacy machine ID.
 // Unlike the relay uuid, its contents are opaque.
 const MAX_DEVICE_UUID_LEN: usize = 128;
-
-// The peer sends this uuid to whatever relay_server names, so keep control
-// bytes out of it (#21). RustDesk clients refuse the same set on their side.
-fn validate_relay_uuid(value: &str) -> Result<(), &'static str> {
-    if value.is_empty()
-        || value.len() > MAX_RELAY_UUID_LEN
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("invalid relay uuid");
-    }
-    Ok(())
-}
 
 // A peer acknowledging a RequestRelay leaves both fields empty.
 fn validate_relay_response(uuid: &str, relay_server: &str) -> Result<(), &'static str> {

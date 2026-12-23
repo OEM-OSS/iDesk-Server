@@ -18,6 +18,7 @@
 
 use crate::common::report::{self, Outcome};
 use hbb_common::{log, tokio};
+use once_cell::sync::OnceCell;
 use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
@@ -153,8 +154,15 @@ impl Reports {
 
 lazy_static::lazy_static! {
     static ref STATE: RwLock<State> = Default::default();
-    static ref SEEN: Mutex<Seen> = Default::default();
     static ref REPORTS: Mutex<Reports> = Default::default();
+}
+
+// Only the console link uses the registration index. In standalone mode
+// no HTTP task runs to prune it, so never create it in the first place.
+static SEEN: OnceCell<Mutex<Seen>> = OnceCell::new();
+
+pub(crate) fn enable_registration_tracking() {
+    SEEN.get_or_init(Mutex::default);
 }
 
 fn norm(ip: IpAddr) -> IpAddr {
@@ -186,8 +194,13 @@ impl State {
 
 /// A peer finished registering from `ip`.
 pub fn note_registration(id: &str, ip: IpAddr) {
+    record_registration(&SEEN, id, ip);
+}
+
+fn record_registration(cache: &OnceCell<Mutex<Seen>>, id: &str, ip: IpAddr) {
+    let Some(index) = cache.get() else { return };
+    let Ok(mut seen) = index.lock() else { return };
     let ip = norm(ip);
-    let Ok(mut seen) = SEEN.lock() else { return };
     if let Some(old) = seen.by_id.insert(id.to_owned(), ip) {
         if old != ip {
             if let Some(ids) = seen.by_ip.get_mut(&old) {
@@ -204,7 +217,9 @@ pub fn note_registration(id: &str, ip: IpAddr) {
 /// Peers registered from `ip` recently, not counting `target`: a device never
 /// connects to itself, so the target cannot be the one asking.
 pub(crate) fn candidates(ip: IpAddr, target: &str) -> Vec<String> {
-    let Ok(seen) = SEEN.lock() else { return vec![] };
+    let Some(seen) = SEEN.get().and_then(|index| index.lock().ok()) else {
+        return vec![];
+    };
     seen.by_ip
         .get(&norm(ip))
         .map(|ids| {
@@ -217,7 +232,9 @@ pub(crate) fn candidates(ip: IpAddr, target: &str) -> Vec<String> {
 }
 
 fn prune_seen() {
-    let Ok(mut seen) = SEEN.lock() else { return };
+    let Some(mut seen) = SEEN.get().and_then(|index| index.lock().ok()) else {
+        return;
+    };
     let keep = REG_WINDOW * 2;
     seen.by_ip.retain(|_, ids| {
         ids.retain(|_, tm| tm.elapsed() < keep);
@@ -333,7 +350,10 @@ pub fn note_local_addr(id: &str, local_addr: SocketAddr, from: IpAddr) {
     if !report::valid_field(id, 100) || lan.is_unspecified() || lan.is_loopback() {
         return;
     }
-    let registered = SEEN.lock().ok().and_then(|s| s.by_id.get(id).copied());
+    let registered = SEEN
+        .get()
+        .and_then(|index| index.lock().ok())
+        .and_then(|s| s.by_id.get(id).copied());
     if registered != Some(norm(from)) {
         return;
     }
@@ -426,6 +446,7 @@ pub fn start() {
     let Some((url, secret)) = crate::common::console_link() else {
         return;
     };
+    enable_registration_tracking();
     let interval = crate::common::get_arg_opt("IDESK_POLICY_INTERVAL")
         .and_then(|x| x.trim().parse::<u64>().ok())
         .unwrap_or(5)
@@ -733,7 +754,23 @@ mod tests {
     }
 
     #[test]
+    fn registrations_are_only_tracked_for_the_console_link() {
+        let index = OnceCell::<Mutex<Seen>>::new();
+        let ip = "192.0.2.4".parse().unwrap();
+        record_registration(&index, "standalone", ip);
+        assert!(index.get().is_none());
+
+        index.get_or_init(Mutex::default);
+        record_registration(&index, "linked", ip);
+        let seen = index.get().unwrap().lock().unwrap();
+        assert_eq!(seen.by_id.len(), 1);
+        assert_eq!(seen.by_id.get("linked"), Some(&ip));
+        assert!(seen.by_ip[&ip].contains_key("linked"));
+    }
+
+    #[test]
     fn ipv4_mapped_addresses_match_plain_ipv4() {
+        enable_registration_tracking();
         let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
         let plain: IpAddr = "10.1.2.3".parse().unwrap();
         note_registration("unit-peer-a", mapped);

@@ -164,6 +164,14 @@ async fn relay_websocket_pairs_and_carries_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let _hbbr = spawn_hbbr(dir.path()).await;
 
+    // A malformed ID must close the first leg instead of leaving it waiting
+    // for a partner. Both transports go through the same pairing gate.
+    let mut invalid = ws_join("not a relay id", KEY).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), invalid.next()).await,
+        Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_))))
+    ));
+
     // WebSocket to WebSocket.
     let mut a = ws_join("ws-ws", KEY).await;
     sleep(Duration::from_millis(300)).await;
@@ -176,9 +184,16 @@ async fn relay_websocket_pairs_and_carries_bytes() {
 
     // WebSocket (the browser) to TCP (a desktop peer).
     let ip = non_loopback_ip().expect("a non-loopback address to reach hbbr over TCP");
-    let mut browser = ws_join("ws-tcp", KEY).await;
+    let mut invalid_tcp = tcp_join(ip, &"x".repeat(129)).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), invalid_tcp.next()).await,
+        Ok(None | Some(Err(_)))
+    ));
+    let boundary = "ab-1_".repeat(25) + "123";
+    assert_eq!(boundary.len(), 128);
+    let mut browser = ws_join(&boundary, KEY).await;
     sleep(Duration::from_millis(300)).await;
-    let mut desktop = tcp_join(ip, "ws-tcp").await;
+    let mut desktop = tcp_join(ip, &boundary).await;
     sleep(Duration::from_millis(300)).await;
     browser
         .send(Message::Binary(b"to desktop".to_vec().into()))

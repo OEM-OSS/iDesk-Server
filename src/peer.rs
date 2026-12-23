@@ -419,6 +419,7 @@ mod tests {
     #[test]
     fn pruning_peers_keeps_the_policy_address_match() {
         let ip: std::net::IpAddr = "198.51.100.40".parse().unwrap();
+        crate::policy::enable_registration_tracking();
         crate::policy::note_registration("prune-policy-a", ip);
         let mut map = HashMap::new();
         map.insert("prune-policy-a".to_owned(), peer(3600, 3600));

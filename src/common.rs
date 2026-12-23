@@ -22,6 +22,21 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+/// The same relay identifier travels through hbbs signalling and both
+/// sides of an hbbr pair. Keep their wire contract identical.
+pub(crate) fn validate_relay_uuid(value: &str) -> std::result::Result<(), &'static str> {
+    const MAX_RELAY_UUID_LEN: usize = 128;
+    if value.is_empty()
+        || value.len() > MAX_RELAY_UUID_LEN
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid relay uuid");
+    }
+    Ok(())
+}
+
 /// Both services bind a WebSocket listener two ports above the base port.
 pub fn validate_port(port: i32, minimum: i32) -> Result<()> {
     if !(minimum..=65533).contains(&port) {

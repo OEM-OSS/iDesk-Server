@@ -582,7 +582,7 @@ async fn make_pair_(
         log::warn!("Relay authentication failed from {} - invalid key", addr);
         return;
     }
-    if rf.uuid.is_empty() {
+    if crate::common::validate_relay_uuid(&rf.uuid).is_err() {
         return;
     }
     drop(bytes);
