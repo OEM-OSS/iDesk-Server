@@ -19,7 +19,7 @@ use hbb_common::{
     timeout,
     tokio::{
         self,
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::AsyncReadExt,
         net::{TcpListener, TcpStream},
         sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
         time::{interval, Duration},
@@ -510,7 +510,9 @@ async fn handle_connection(
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                     let res = check_cmd(data, limiter).await;
-                    stream.write_all(res.as_bytes()).await.ok();
+                    if let Err(err) = crate::common::write_console_reply(&mut stream, &res).await {
+                        log::warn!("Failed to send hbbr console reply: {err}");
+                    }
                 }
             }
         });
