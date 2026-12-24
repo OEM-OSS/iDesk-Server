@@ -758,6 +758,19 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "token-of-approved").await;
     assert_forwarded(&mut conn, &target).await;
 
+    // Relay admission needs the original credential, but the target must never receive it.
+    let mut denied = request_relay(PORT_TOKEN, &target.id, "token-of-pending").await;
+    assert_relay_refused(&mut denied, DENY_UNAPPROVED).await;
+    for token in ["token-of-approved".to_owned(), ticket(600)] {
+        let _conn = request_relay(PORT_TOKEN, &target.id, &token).await;
+        let forwarded = target.forwarded(3000).await.expect("relay request");
+        assert!(forwarded.has_request_relay());
+        let relay = forwarded.request_relay();
+        assert!(relay.token.is_empty());
+        assert!(relay.control_permissions.is_none());
+        assert_eq!(relay.controlled_context.conn_audit_ref, "cd1/relay");
+    }
+
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(600)).await;
     assert_forwarded(&mut conn, &target).await;
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(-5)).await;

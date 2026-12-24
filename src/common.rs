@@ -94,6 +94,17 @@ pub async fn listen_console(
     }
 }
 
+/// Bound the entire reply, including partial writes to a slow local console.
+pub(crate) async fn write_console_reply(
+    stream: &mut (impl hbb_common::tokio::io::AsyncWrite + Unpin),
+    reply: &str,
+) -> std::io::Result<()> {
+    use hbb_common::tokio::io::AsyncWriteExt;
+    hbb_common::timeout(1_000, stream.write_all(reply.as_bytes()))
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)?
+}
+
 pub async fn accept_or_pending(
     listener: Option<&hbb_common::tokio::net::TcpListener>,
 ) -> std::io::Result<(hbb_common::tokio::net::TcpStream, SocketAddr)> {
@@ -713,6 +724,32 @@ mod tests {
     use super::*;
     use hbb_common::tokio;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn console_reply_completes_partial_writes() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut writer, mut reader) = tokio::io::duplex(4);
+        let reply = "first line\nsecond line\n";
+        let mut received = Vec::new();
+        let (sent, read) = tokio::join!(
+            async move { write_console_reply(&mut writer, reply).await },
+            reader.read_to_end(&mut received),
+        );
+        sent.unwrap();
+        read.unwrap();
+        assert_eq!(received, reply.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn console_reply_times_out_when_the_reader_stalls() {
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        let err = hbb_common::timeout(5_000, write_console_reply(&mut writer, "reply"))
+            .await
+            .expect("console write did not enforce its deadline")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn listener_ports_leave_room_for_the_websocket() {

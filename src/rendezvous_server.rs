@@ -48,7 +48,7 @@ use hbb_common::{
     timeout,
     tokio::{
         self,
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::AsyncReadExt,
         net::{TcpListener, TcpStream},
         sync::{mpsc, Mutex},
         time::{interval, Duration},
@@ -957,7 +957,7 @@ impl RendezvousServer {
                     );
                     return true;
                 }
-                Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
+                Some(rendezvous_message::Union::RequestRelay(rf)) => {
                     // The length only: relay uuids are not logged.
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
@@ -984,9 +984,15 @@ impl RendezvousServer {
                     {
                         let target = rf.id.clone();
                         let mut msg_out = RendezvousMessage::new();
-                        rf.socket_addr = AddrMangle::encode(addr).into();
-                        rf.controlled_context = Self::audit_context("relay");
-                        msg_out.set_request_relay(rf);
+                        // The token is for admission only. The peer trusts permission
+                        // overrides and audit context as server-issued metadata.
+                        msg_out.set_request_relay(RequestRelay {
+                            socket_addr: AddrMangle::encode(addr).into(),
+                            token: String::new(),
+                            control_permissions: MessageField::none(),
+                            controlled_context: Self::audit_context("relay"),
+                            ..rf
+                        });
                         allow_err!(self.send_to_peer(&target, msg_out).await);
                     }
                     return true;
@@ -2024,7 +2030,9 @@ impl RendezvousServer {
                 if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                     if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                         let res = rs.check_cmd(data).await;
-                        stream.write_all(res.as_bytes()).await.ok();
+                        if let Err(err) = write_console_reply(&mut stream, &res).await {
+                            log::warn!("Failed to send hbbs console reply: {err}");
+                        }
                     }
                 }
             });

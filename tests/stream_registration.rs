@@ -612,17 +612,37 @@ async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
     register(&mut device, "123456770").await;
     let mut controller = server.ws_ip("198.51.100.31").await;
     let mut msg = RendezvousMessage::new();
-    msg.set_request_relay(RequestRelay {
+    let mut request = RequestRelay {
         id: "123456770".into(),
         uuid: "relay-uuid".into(),
         licence_key: server.key.clone(),
+        relay_server: "relay.example:21117".into(),
+        secure: true,
+        conn_type: ConnType::FILE_TRANSFER.into(),
+        switch_code: "test-switch".into(),
+        token: "test-token".into(),
         ..Default::default()
-    });
+    };
+    let permissions = request.control_permissions.mut_or_insert_default();
+    permissions.permissions = 2;
+    let context = request.controlled_context.mut_or_insert_default();
+    context.conn_audit_ref = "client-tag".into();
+    msg.set_request_relay(request);
     send(&mut controller, msg).await;
     let forwarded = recv(&mut device).await;
     assert!(forwarded.has_request_relay());
-    assert_eq!(forwarded.request_relay().controlled_context.conn_audit_ref, "cd1/relay");
-    let correlation = forwarded.request_relay().socket_addr.clone();
+    let relay = forwarded.request_relay();
+    assert!(relay.token.is_empty());
+    assert!(relay.control_permissions.is_none());
+    assert_eq!(relay.controlled_context.conn_audit_ref, "cd1/relay");
+    assert_eq!(relay.id, "123456770");
+    assert_eq!(relay.uuid, "relay-uuid");
+    assert_eq!(relay.licence_key, server.key);
+    assert_eq!(relay.relay_server, "relay.example:21117");
+    assert!(relay.secure);
+    assert_eq!(relay.conn_type.enum_value().unwrap(), ConnType::FILE_TRANSFER);
+    assert_eq!(relay.switch_code, "test-switch");
+    let correlation = relay.socket_addr.clone();
     assert_eq!(
         AddrMangle::decode(&correlation).ip().to_string(),
         "198.51.100.31"
