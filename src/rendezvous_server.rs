@@ -72,7 +72,7 @@ use std::{
 enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
     RelayServers0(String),
-    RelayServers(RelayServers),
+    RelayProbe(Arc<RelayServers>, RelayServers),
 }
 
 /// Versioned so the console can tell our tags from anything else in the field.
@@ -203,6 +203,28 @@ type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
+
+#[derive(Default)]
+struct RelayPool {
+    configured: Arc<RelayServers>,
+    active: Arc<RelayServers>,
+}
+
+impl RelayPool {
+    fn configure(&mut self, servers: RelayServers) {
+        self.configured = Arc::new(servers);
+        self.active = self.configured.clone();
+    }
+
+    fn apply_probe(&mut self, source: &Arc<RelayServers>, reachable: RelayServers) {
+        // Each configuration has a distinct allocation, even A -> B -> A.
+        // Keep the last usable list when all probes time out.
+        if Arc::ptr_eq(&self.configured, source) && !reachable.is_empty() {
+            self.active = Arc::new(reachable);
+        }
+    }
+}
+
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 // Native clients send a binary device identifier or a legacy machine ID.
@@ -306,8 +328,8 @@ pub struct RendezvousServer {
     registration_locks: RegistrationLocks,
     pm: PeerMap,
     tx: Sender,
-    relay_servers: Arc<RelayServers>,
-    relay_servers0: Arc<RelayServers>,
+    // Persistent TCP and WS handlers must see the same updates as the UDP loop.
+    relay_pool: Arc<std::sync::Mutex<RelayPool>>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
 }
@@ -427,8 +449,7 @@ impl RendezvousServer {
             registration_locks: Default::default(),
             pm,
             tx: tx.clone(),
-            relay_servers: Default::default(),
-            relay_servers0: Default::default(),
+            relay_pool: Default::default(),
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
@@ -562,8 +583,8 @@ impl RendezvousServer {
                     tokio::spawn(async move { pm.prune().await });
                 }
                 _ = timer_check_relay.tick() => {
-                    if self.relay_servers0.len() > 1 {
-                        let rs = self.relay_servers0.clone();
+                    let rs = self.relays().configured.clone();
+                    if rs.len() > 1 {
                         let tx = self.tx.clone();
                         tokio::spawn(async move {
                             check_relay_servers(rs, tx).await;
@@ -578,7 +599,7 @@ impl RendezvousServer {
                             }
                         }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
-                        Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
+                        Data::RelayProbe(source, rs) => { self.relays().apply_probe(&source, rs); }
                     }
                 }
                 res = socket.next() => {
@@ -808,7 +829,13 @@ impl RendezvousServer {
         if !self.check_ip_blocker(&ip, &id).await {
             return TOO_FREQUENT;
         }
-        let peer = self.pm.get_or(&id).await;
+        let peer = match self.pm.get_or(&id).await {
+            Ok(peer) => peer,
+            Err(err) => {
+                log::error!("Registration lookup failed: {}", err);
+                return register_pk_response::Result::SERVER_ERROR;
+            }
+        };
         let (changed, ip_changed) = {
             let peer = peer.read().await;
             if peer.uuid.is_empty() {
@@ -1285,7 +1312,14 @@ impl RendezvousServer {
         // fetch local addrs if in same intranet.
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
-        if let Some(peer) = self.pm.get(&id).await {
+        let target = match self.pm.get(&id).await {
+            Ok(peer) => peer,
+            Err(err) => {
+                log::error!("Target lookup failed: {}", err);
+                return Ok((Self::punch_refusal(punch_hole_response::Failure::OFFLINE, ""), None));
+            }
+        };
+        if let Some(peer) = target {
             let endpoint = peer.read().await.endpoint();
             if let Err(reason) = policy::check_target(&id) {
                 log::info!("Policy: refused punch from {} to {}: {}", peer_ip, id, reason);
@@ -1784,20 +1818,24 @@ impl RendezvousServer {
         }
     }
 
-    fn parse_relay_servers(&mut self, relay_servers: &str) {
+    fn relays(&self) -> std::sync::MutexGuard<'_, RelayPool> {
+        self.relay_pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn parse_relay_servers(&self, relay_servers: &str) {
         let rs = get_servers(relay_servers, "relay-servers");
-        self.relay_servers0 = Arc::new(rs);
-        self.relay_servers = self.relay_servers0.clone();
+        self.relays().configure(rs);
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
-        if self.relay_servers.is_empty() {
-            return "".to_owned();
-        } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
+        let active = self.relays().active.clone();
+        if active.is_empty() {
+            return String::new();
+        } else if active.len() == 1 {
+            return active[0].clone();
         }
-        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+        let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % active.len();
+        active[i].clone()
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1830,7 +1868,8 @@ impl RendezvousServer {
                 if let Some(rs) = fds.next() {
                     self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
                 } else {
-                    for ip in self.relay_servers.iter() {
+                    let active = self.relays().active.clone();
+                    for ip in active.iter() {
                         let _ = writeln!(res, "{ip}");
                     }
                 }
@@ -2263,8 +2302,11 @@ impl RendezvousServer {
             Bytes::new()
         } else {
             match self.pm.get(&id).await {
-                Some(peer) => {
+                Ok(Some(peer)) => {
                     let pk = peer.read().await.pk.clone();
+                    if pk.is_empty() {
+                        return Bytes::new();
+                    }
                     sign::sign(
                         &IdPk {
                             id,
@@ -2277,7 +2319,11 @@ impl RendezvousServer {
                     )
                     .into()
                 }
-                _ => Bytes::new(),
+                Ok(None) => Bytes::new(),
+                Err(err) => {
+                    log::error!("Peer key lookup failed: {}", err);
+                    Bytes::new()
+                }
             }
         }
     }
@@ -2352,7 +2398,7 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     log::debug!("check_relay_servers");
     let rs = std::mem::take(&mut *rs.lock().await);
     if !rs.is_empty() {
-        tx.send(Data::RelayServers(rs)).ok();
+        tx.send(Data::RelayProbe(rs0, rs)).ok();
     }
 }
 
@@ -2838,6 +2884,24 @@ mod key_exchange_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_probes_cannot_replace_a_reconfigured_relay_list() {
+        let mut pool = RelayPool::default();
+        let original = vec!["first".to_owned(), "second".to_owned()];
+        pool.configure(original.clone());
+        let old = pool.configured.clone();
+        pool.apply_probe(&old, vec!["first".to_owned()]);
+        assert_eq!(pool.active.as_slice(), ["first"]);
+        pool.apply_probe(&old, vec![]);
+        assert_eq!(pool.active.as_slice(), ["first"]);
+
+        for replacement in [vec!["single".to_owned()], vec![], original] {
+            pool.configure(replacement.clone());
+            pool.apply_probe(&old, vec!["second".to_owned()]);
+            assert_eq!(pool.active.as_ref(), &replacement);
+        }
+    }
 
     #[test]
     fn mapped_and_plain_ips_match_existing_registrations() {

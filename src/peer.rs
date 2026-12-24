@@ -168,6 +168,13 @@ impl PeerMap {
             match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
                 Ok(guid) => guid,
                 Err(err) => {
+                    // A concurrent writer may have claimed the ID after the
+                    // lookup. Drop only our uncommitted placeholder so the
+                    // next registration rechecks the persisted identity.
+                    let mut map = self.map.write().await;
+                    if matches!(map.get(&id), Some(p) if Arc::ptr_eq(p, &peer)) {
+                        map.remove(&id);
+                    }
                     log::error!("db.insert_peer failed: {}", err);
                     return register_pk_response::Result::SERVER_ERROR;
                 }
@@ -188,11 +195,12 @@ impl PeerMap {
     }
 
     #[inline]
-    pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
+    pub(crate) async fn get(&self, id: &str) -> ResultType<Option<LockPeer>> {
         let p = self.map.read().await.get(id).cloned();
         if p.is_some() {
-            return p;
-        } else if let Ok(Some(v)) = self.db.get_peer(id).await {
+            return Ok(p);
+        }
+        if let Some(v) = self.db.get_peer(id).await? {
             let peer = Peer {
                 guid: v.guid,
                 uuid: v.uuid.into(),
@@ -212,23 +220,20 @@ impl PeerMap {
                 .entry(id.to_owned())
                 .or_insert(peer)
                 .clone();
-            return Some(peer);
+            return Ok(Some(peer));
         }
-        None
+        Ok(None)
     }
 
+    /// Called under the ID's registration lock. Only an authoritative miss
+    /// can start a new identity. A failed read must remain retryable.
     #[inline]
-    pub(crate) async fn get_or(&self, id: &str) -> LockPeer {
-        if let Some(p) = self.get(id).await {
-            return p;
+    pub(crate) async fn get_or(&self, id: &str) -> ResultType<LockPeer> {
+        if let Some(p) = self.get(id).await? {
+            return Ok(p);
         }
         let mut w = self.map.write().await;
-        if let Some(p) = w.get(id) {
-            return p.clone();
-        }
-        let tmp = LockPeer::default();
-        w.insert(id.to_owned(), tmp.clone());
-        tmp
+        Ok(w.entry(id.to_owned()).or_default().clone())
     }
 
     /// Forget `id`, in the database and in memory, and close its stream
@@ -354,7 +359,74 @@ pub(crate) fn ip_blocker_allows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::tokio;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn failed_lookup_does_not_cache_a_new_identity() {
+        use sqlx::Connection as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.sqlite3");
+        let path = path.to_str().unwrap();
+        let peers = PeerMap::new(path).await.unwrap();
+        let id = "123456781";
+        let guid = peers
+            .db
+            .insert_peer(id, b"original", &[1; 32], "{}")
+            .await
+            .unwrap();
+        // Force a real SQLx read error, then restore valid UTF-8 without
+        // replacing or pruning the in-memory PeerMap.
+        let mut conn = sqlx::SqliteConnection::connect(path).await.unwrap();
+        sqlx::query("UPDATE peer SET info = CAST(X'FF' AS TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(peers.get_or(id).await.is_err());
+        assert!(!peers.is_in_memory(id).await);
+        sqlx::query("UPDATE peer SET info = '{}'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let peer = peers.get_or(id).await.unwrap();
+        let saved = peer.read().await;
+        assert_eq!(saved.guid, guid);
+        assert_eq!(saved.uuid.as_ref(), b"original");
+        assert_eq!(saved.pk.as_ref(), &[1; 32]);
+    }
+
+    #[tokio::test]
+    async fn failed_first_insert_rechecks_the_owner_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.sqlite3");
+        let mut peers = PeerMap::new(path.to_str().unwrap()).await.unwrap();
+        let id = "123456782";
+        let pending = peers.get_or(id).await.unwrap();
+        let guid = peers
+            .db
+            .insert_peer(id, b"original", &[1; 32], "{}")
+            .await
+            .unwrap();
+        let result = peers
+            .update_pk(
+                id.to_owned(),
+                pending,
+                "192.0.2.10:21116".parse().unwrap(),
+                Bytes::from_static(b"different"),
+                vec![2; 32].into(),
+                "192.0.2.10".to_owned(),
+            )
+            .await;
+        assert_eq!(result, register_pk_response::Result::SERVER_ERROR);
+        assert!(!peers.is_in_memory(id).await);
+        let owner = peers.get_or(id).await.unwrap();
+        let saved = owner.read().await;
+        assert_eq!(saved.guid, guid);
+        assert_eq!(saved.uuid.as_ref(), b"original");
+        assert_eq!(saved.pk.as_ref(), &[1; 32]);
+    }
 
     #[test]
     fn windows_database_requires_a_choice_before_switching_paths() {

@@ -308,8 +308,9 @@ the workspace, cross-compiles the `idesk-server` Cargo package and builds the
 `validate_only` on a manual run to check the build without Docker Hub login
 or publication. Manual runs on `test` replace only `oemoss/idesk-server:test`.
 On `main`, a manual run publishes `latest` and the full `X.Y.Z` version
-from `Cargo.toml` or the version input. A stable release uses its version
-tag instead. Other refs and prereleases do not publish Docker images.
+from `Cargo.toml`. An optional manual version or stable release tag must
+match that version (a leading `v` is accepted). Other refs and prereleases
+do not publish Docker images.
 
 Publish Server before building the matching Web image. Web resolves the
 Server tag once and uses the same multi-platform digest throughout its build.
