@@ -3,7 +3,7 @@
 # building under emulation is the better part of an hour.
 #
 # The release workflow packages the same three iDesk binaries for both targets.
-FROM alpine:3.20
+FROM alpine:3.25
 
 # The console link uses native roots. Alpine normally ships the CA bundle.
 RUN test -s /etc/ssl/certs/ca-certificates.crt || apk add --no-cache ca-certificates
