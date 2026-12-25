@@ -134,9 +134,29 @@ struct Reports {
 }
 
 impl Reports {
+    fn note(&mut self, id: &str, ip: IpAddr, seen_at: u64) {
+        if let Some((previous, time)) = self.sent.get(id) {
+            if *previous == ip && time.elapsed() < LOCAL_ADDR_RESEND {
+                return;
+            }
+        }
+        if self.pending.len() < MAX_PENDING_REPORTS || self.pending.contains_key(id) {
+            // Once B is queued or in flight, a return to A is new information,
+            // even if the console acknowledged A less than ten minutes ago.
+            self.sent.remove(id);
+            self.pending.insert(id.to_owned(), (ip, seen_at));
+        }
+    }
+
     fn finish(&mut self, row: AddrReport, result: Outcome) {
         match result {
             Outcome::Sent => {
+                if let Some((newer, _)) = self.pending.get(&row.id) {
+                    if *newer != row.ip {
+                        return;
+                    }
+                    self.pending.remove(&row.id);
+                }
                 // At capacity an uncached ID may be reported again. Avoid
                 // discarding new addresses just to keep deduplication state.
                 if self.sent.len() < MAX_SENT_REPORTS || self.sent.contains_key(&row.id) {
@@ -242,6 +262,11 @@ fn prune_seen() {
     });
     let Seen { by_ip, by_id } = &mut *seen;
     by_id.retain(|id, ip| by_ip.get(ip).map_or(false, |ids| ids.contains_key(id)));
+}
+
+/// Routing hint only. Authorization always goes through check_initiator.
+pub(crate) fn has_web_ticket_prefix(token: &str) -> bool {
+    matches!(token.split_once('.'), Some((TICKET_PREFIX | BOUND_TICKET_PREFIX, _)))
 }
 
 /// A console-signed ticket for its own web client, for a session to `target`.
@@ -358,14 +383,7 @@ pub fn note_local_addr(id: &str, local_addr: SocketAddr, from: IpAddr) {
         return;
     }
     let Ok(mut reports) = REPORTS.lock() else { return };
-    if let Some((ip, tm)) = reports.sent.get(id) {
-        if *ip == lan && tm.elapsed() < LOCAL_ADDR_RESEND {
-            return;
-        }
-    }
-    if reports.pending.len() < MAX_PENDING_REPORTS || reports.pending.contains_key(id) {
-        reports.pending.insert(id.to_owned(), (lan, now_secs()));
-    }
+    reports.note(id, lan, now_secs());
 }
 
 /// One line for the `policy` admin command.
@@ -644,6 +662,34 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn returning_lan_address_supersedes_queued_and_in_flight_changes() {
+        let a = "192.168.77.20".parse().unwrap();
+        let b = "192.168.77.21".parse().unwrap();
+        let row = |ip, seen_at| AddrReport { id: "device".into(), ip, seen_at };
+        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry)] {
+            let mut reports = Reports::default();
+            reports.finish(row(a, 1), Outcome::Sent);
+            reports.note("device", a, 2);
+            assert!(reports.pending.is_empty());
+            reports.note("device", b, 3);
+            if outcome.is_some() {
+                assert_eq!(reports.pending.remove("device"), Some((b, 3)));
+            }
+            reports.note("device", a, 4);
+            if let Some(result) = outcome {
+                reports.finish(row(b, 3), result);
+            }
+            assert_eq!(reports.pending["device"], (a, 4));
+            assert!(!reports.sent.contains_key("device"));
+            reports.pending.clear();
+            reports.note("device", a, 5);
+            reports.finish(row(a, 4), Outcome::Sent);
+            assert!(reports.pending.is_empty());
+            assert_eq!(reports.sent["device"].0, a);
         }
     }
 
