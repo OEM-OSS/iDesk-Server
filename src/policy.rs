@@ -160,6 +160,16 @@ impl Reports {
         }
     }
 
+    fn next_flush_delay(&self, interval: Duration) -> Duration {
+        // A device may have waited a full policy interval before its first
+        // report. Waiting another 300s can expire it before its first retry.
+        if self.deferred.is_empty() {
+            interval
+        } else {
+            interval.min(Duration::from_secs(UNREGISTERED_RETRY))
+        }
+    }
+
     fn batch(&mut self) -> Vec<AddrReport> {
         self.batch_at(now_secs())
     }
@@ -556,7 +566,8 @@ async fn run(url: String, secret: String, every: Duration) {
     let report_secret = secret.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(every).await;
+            let delay = REPORTS.lock().map(|r| r.next_flush_delay(every)).unwrap_or(every);
+            tokio::time::sleep(delay).await;
             flush_addresses(&reporter, &endpoint, &report_secret).await;
         }
     });
@@ -774,6 +785,27 @@ mod tests {
         reports.finish(row, Outcome::Unregistered);
         assert!(reports.batch_at(seen + LOCAL_ADDR_RESEND.as_secs()).is_empty());
         assert!(reports.deferred.is_empty());
+    }
+
+    #[test]
+    fn slow_policy_poll_does_not_expire_the_first_lan_retry() {
+        let mut reports = Reports::default();
+        let policy = Duration::from_secs(300);
+        let seen = now_secs() - policy.as_secs();
+        let ip = "192.168.0.8".parse().unwrap();
+        reports.note("early", ip, seen);
+        assert_eq!(reports.next_flush_delay(policy), policy);
+        let first = reports.batch_at(seen + policy.as_secs()).pop().unwrap();
+        reports.finish(first, Outcome::Unregistered);
+
+        let delay = reports.next_flush_delay(policy);
+        assert_eq!(delay.as_secs(), UNREGISTERED_RETRY);
+        assert_eq!(reports.next_flush_delay(Duration::from_secs(5)).as_secs(), 5);
+        let retry_at = now_secs() + delay.as_secs();
+        let retry = reports.batch_at(retry_at).pop().unwrap();
+        assert_eq!((retry.ip, retry.seen_at), (ip, seen));
+        reports.finish(retry, Outcome::Sent);
+        assert_eq!(reports.next_flush_delay(policy), policy);
     }
 
     #[test]
