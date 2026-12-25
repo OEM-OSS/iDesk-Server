@@ -664,7 +664,10 @@ impl RendezvousServer {
                                 log::debug!("UDP send to {} failed: {}", addr, err);
                             }
                         }
-                        Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+                        Data::RelayServers0(rs) => {
+                            self.parse_relay_servers(&rs);
+                            timer_check_relay.reset_immediately();
+                        }
                         Data::RelayProbe(source, rs) => { self.relays().apply_probe(&source, rs); }
                     }
                 }
@@ -1908,16 +1911,10 @@ impl RendezvousServer {
     fn parse_relay_servers(&self, relay_servers: &str) {
         let configured = relay_endpoints(relay_servers);
         log::info!("relay-servers={:?}", configured);
-        // Preserve the previous initial native selection, but never let DNS
-        // remove a configured address from future probes or browser routing.
-        let resolved = configured.iter()
-            .filter(|host| test_if_valid_server(host, "relay-servers").is_ok())
-            .cloned()
-            .collect();
-        let mut pool = self.relays();
-        pool.configure(configured);
-        let source = pool.configured.clone();
-        pool.apply_probe(&source, resolved);
+        // Never resolve host names on the signalling loop. The first timer
+        // tick (also requested after a settings change) probes the new pool.
+        // A single endpoint needs no local lookup: it is advertised as-is.
+        self.relays().configure(configured);
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
@@ -2477,27 +2474,23 @@ impl RendezvousServer {
 }
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
-    let mut futs = Vec::new();
-    let rs = Arc::new(Mutex::new(Vec::new()));
-    for x in rs0.iter() {
-        let mut host = x.to_owned();
-        if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
+    let checks = rs0.iter().map(|endpoint| {
+        let host = if endpoint.contains(':') {
+            endpoint.clone()
+        } else {
+            format!("{}:{}", endpoint, config::RELAY_PORT)
+        };
+        async move {
+            // FramedStream limits each connect, but not the preceding DNS
+            // lookup. Bound the entire probe, including all address families.
+            let probe = FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT);
+            matches!(timeout(CHECK_RELAY_TIMEOUT, probe).await, Ok(Ok(_)))
         }
-        let rs = rs.clone();
-        let x = x.clone();
-        futs.push(tokio::spawn(async move {
-            if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok()
-            {
-                rs.lock().await.push(x);
-            }
-        }));
-    }
-    join_all(futs).await;
-    log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
+    });
+    let reachable = join_all(checks).await;
+    let rs: Vec<_> = rs0.iter().zip(reachable)
+        .filter_map(|(endpoint, ok)| ok.then(|| endpoint.clone()))
+        .collect();
     if !rs.is_empty() {
         tx.send(Data::RelayProbe(rs0, rs)).ok();
     }
@@ -3025,6 +3018,22 @@ mod tests {
             relay_endpoints("relay_node, [::1]:21117, host bad,https://x,127.0.0.1:21117"),
             vec!["relay_node", "[::1]:21117", "127.0.0.1:21117"]
         );
+    }
+
+    #[hbb_common::tokio::test]
+    async fn probe_includes_reachable_relays_without_reordering_the_bridge() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = vec![a.local_addr().unwrap().to_string(), b.local_addr().unwrap().to_string()];
+        let mut pool = RelayPool::default();
+        pool.configure(endpoints.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        check_relay_servers(pool.configured.clone(), tx).await;
+        let Some(Data::RelayProbe(source, reachable)) = rx.recv().await else {
+            panic!("missing probe result");
+        };
+        assert!(Arc::ptr_eq(&pool.configured, &source));
+        assert_eq!(reachable, endpoints);
     }
 
     #[test]

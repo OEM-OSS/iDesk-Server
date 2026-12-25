@@ -38,6 +38,7 @@ const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const REG_WINDOW: Duration = Duration::from_secs(30);
 /// Report an unchanged LAN address again only after this long.
 const LOCAL_ADDR_RESEND: Duration = Duration::from_secs(600);
+const UNREGISTERED_RETRY: u64 = 30;
 const MAX_PENDING_REPORTS: usize = 5000;
 const MAX_SENT_REPORTS: usize = 10_000;
 const TICKET_PREFIX: &str = "cdw1";
@@ -131,6 +132,9 @@ struct Seen {
 struct Reports {
     pending: HashMap<String, (IpAddr, u64)>,
     sent: HashMap<String, (IpAddr, Instant)>,
+    // Unknown IDs must not occupy the delivery slots for known devices.
+    // Value is (address, original observation, next attempt).
+    deferred: HashMap<String, (IpAddr, u64, u64)>,
 }
 
 impl Reports {
@@ -140,7 +144,15 @@ impl Reports {
                 return;
             }
         }
+        if let Some((waiting, seen, _)) = self.deferred.get_mut(id) {
+            *seen = (*seen).max(seen_at);
+            if *waiting == ip {
+                return;
+            }
+            *waiting = ip;
+        }
         if self.pending.len() < MAX_PENDING_REPORTS || self.pending.contains_key(id) {
+            self.deferred.remove(id);
             // Once B is queued or in flight, a return to A is new information,
             // even if the console acknowledged A less than ten minutes ago.
             self.sent.remove(id);
@@ -149,6 +161,22 @@ impl Reports {
     }
 
     fn batch(&mut self) -> Vec<AddrReport> {
+        self.batch_at(now_secs())
+    }
+
+    fn batch_at(&mut self, now: u64) -> Vec<AddrReport> {
+        let pending = &mut self.pending;
+        self.deferred.retain(|id, value| {
+            let (ip, seen, due) = *value;
+            if now.saturating_sub(seen) >= LOCAL_ADDR_RESEND.as_secs() {
+                return false;
+            }
+            if now < due || pending.len() >= MAX_PENDING_REPORTS {
+                return true;
+            }
+            pending.entry(id.clone()).or_insert((ip, seen));
+            false
+        });
         self.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
         // There is one sender. Keep each slot until its response arrives so
         // new IDs cannot fill the queue and displace an in-flight correction.
@@ -171,6 +199,17 @@ impl Reports {
                 // discarding new addresses just to keep deduplication state.
                 if self.sent.len() < MAX_SENT_REPORTS || self.sent.contains_key(&row.id) {
                     self.sent.insert(row.id, (row.ip, Instant::now()));
+                }
+            }
+            Outcome::Unregistered => {
+                if let Some(&(ip, seen)) = self.pending.get(&row.id) {
+                    if ip != row.ip {
+                        return;
+                    }
+                    self.pending.remove(&row.id);
+                    if self.deferred.len() < MAX_PENDING_REPORTS {
+                        self.deferred.insert(row.id, (ip, seen, now_secs() + UNREGISTERED_RETRY));
+                    }
                 }
             }
             Outcome::Rejected if self.pending.get(&row.id) == Some(&(row.ip, row.seen_at)) => {
@@ -676,7 +715,7 @@ mod tests {
         let a = "192.168.77.20".parse().unwrap();
         let b = "192.168.77.21".parse().unwrap();
         let row = |ip, seen_at| AddrReport { id: "device".into(), ip, seen_at };
-        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry), Some(Outcome::Rejected)] {
+        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry), Some(Outcome::Rejected), Some(Outcome::Unregistered)] {
             let mut reports = Reports::default();
             reports.finish(row(a, 1), Outcome::Sent);
             reports.note("device", a, 2);
@@ -713,6 +752,28 @@ mod tests {
         assert_eq!(reports.pending["device"], (a, 2));
         reports.finish(AddrReport { id: "device".into(), ip: a, seen_at: 2 }, Outcome::Rejected);
         assert_eq!(reports.pending.len(), MAX_PENDING_REPORTS - 1);
+    }
+
+    #[test]
+    fn early_lan_report_retries_without_a_second_observation_and_expires() {
+        let mut reports = Reports::default();
+        let ip: IpAddr = "192.168.0.8".parse().unwrap();
+        let seen = now_secs();
+        reports.note("new", ip, seen);
+        let row = reports.batch_at(seen).pop().unwrap();
+        reports.finish(row, Outcome::Unregistered);
+        assert!(reports.pending.is_empty() && reports.sent.is_empty());
+        let due = reports.deferred["new"].2;
+        assert!(reports.batch_at(due - 1).is_empty());
+        let retry = reports.batch_at(due).pop().unwrap();
+        assert_eq!(retry.seen_at, seen);
+        reports.finish(retry, Outcome::Sent);
+        assert_eq!(reports.sent["new"].0, ip);
+        reports.note("unknown", ip, seen);
+        let row = reports.batch_at(seen).pop().unwrap();
+        reports.finish(row, Outcome::Unregistered);
+        assert!(reports.batch_at(seen + LOCAL_ADDR_RESEND.as_secs()).is_empty());
+        assert!(reports.deferred.is_empty());
     }
 
     #[test]
