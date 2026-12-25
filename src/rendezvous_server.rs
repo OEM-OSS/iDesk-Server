@@ -220,6 +220,34 @@ impl Transport {
     }
 }
 
+// DNS is a reachability signal, not part of the saved configuration. Keep the
+// original order for the browser bridge even when a probe cannot resolve a host.
+fn relay_endpoints(value: &str) -> RelayServers {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|endpoint| {
+            if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+                return addr.port() != 0;
+            }
+            let host = match endpoint.split_once(':') {
+                Some((name, port)) if port.parse::<u16>().unwrap_or(0) > 0 => name,
+                Some(_) => return false,
+                None => *endpoint,
+            };
+            let name = host.strip_suffix('.').unwrap_or(host);
+            !name.is_empty()
+                && name.len() <= 253
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 #[derive(Default)]
 struct RelayPool {
     configured: Arc<RelayServers>,
@@ -1878,8 +1906,18 @@ impl RendezvousServer {
     }
 
     fn parse_relay_servers(&self, relay_servers: &str) {
-        let rs = get_servers(relay_servers, "relay-servers");
-        self.relays().configure(rs);
+        let configured = relay_endpoints(relay_servers);
+        log::info!("relay-servers={:?}", configured);
+        // Preserve the previous initial native selection, but never let DNS
+        // remove a configured address from future probes or browser routing.
+        let resolved = configured.iter()
+            .filter(|host| test_if_valid_server(host, "relay-servers").is_ok())
+            .cloned()
+            .collect();
+        let mut pool = self.relays();
+        pool.configure(configured);
+        let source = pool.configured.clone();
+        pool.apply_probe(&source, resolved);
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
@@ -2969,6 +3007,24 @@ mod tests {
         assert_eq!(pool.browser_relay("", "auto:21117", None), "c:21117");
         assert_eq!(pool.browser_relay("", "auto:21117", lan), "192.168.1.12");
         assert_eq!(pool.browser_relay("bridge:22117", "auto:21117", None), "bridge:22117");
+    }
+
+    #[test]
+    fn unavailable_first_relay_stays_configured_and_can_recover() {
+        let mut pool = RelayPool::default();
+        pool.configure(relay_endpoints("a.invalid:21117, b.invalid, ,bad:0,bad:65536"));
+        let saved = pool.configured.clone();
+        assert_eq!(saved.as_slice(), ["a.invalid:21117", "b.invalid"]);
+        pool.apply_probe(&saved, vec!["b.invalid".into()]);
+        assert_eq!(pool.active.as_slice(), ["b.invalid"]);
+        assert_eq!(pool.browser_relay("", "", None), "a.invalid:21117");
+        assert_eq!(pool.browser_relay("", "bridge:21117", None), "bridge:21117");
+        pool.apply_probe(&saved, saved.as_ref().clone());
+        assert_eq!(pool.active.as_ref(), saved.as_ref());
+        assert_eq!(
+            relay_endpoints("relay_node, [::1]:21117, host bad,https://x,127.0.0.1:21117"),
+            vec!["relay_node", "[::1]:21117", "127.0.0.1:21117"]
+        );
     }
 
     #[test]

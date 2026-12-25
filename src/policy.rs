@@ -527,7 +527,7 @@ async fn run(url: String, secret: String, every: Duration) {
     let mut pending = None;
     let mut write_failed = false;
     loop {
-        match pull(&client, &url, &secret, &mut pending).await {
+        match pull(&client, &url, &secret, every, &mut pending).await {
             Ok(()) => {
                 if failing {
                     log::info!("Console link: reachable again");
@@ -566,11 +566,14 @@ async fn pull(
     client: &reqwest::Client,
     url: &str,
     secret: &str,
+    every: Duration,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
     let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
     let mut req = client
         .get(format!("{url}/api/server/policy"))
+        // Diagnostic hint only. Older consoles ignore this header.
+        .header("X-IDesk-Policy-Interval", every.as_secs().to_string())
         .bearer_auth(secret);
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
