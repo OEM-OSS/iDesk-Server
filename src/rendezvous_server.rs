@@ -227,14 +227,22 @@ struct RelayPool {
 }
 
 impl RelayPool {
-    fn browser_relay(&self, bridge: &str) -> String {
+    fn browser_relay(&self, bridge: &str, advertised: &str, local: Option<&str>) -> String {
         // The browser always opens one configured WSS endpoint. A probe may
         // reorder the native pool, but cannot move that endpoint to a new hbbr.
-        if bridge.is_empty() {
-            self.configured.first().cloned().unwrap_or_default()
-        } else {
-            bridge.to_owned()
+        if !bridge.is_empty() {
+            return bridge.to_owned();
         }
+        // A single saved relay can be a more specific route to the same
+        // process than the address derived from the container's APP_URL.
+        if self.configured.len() <= 1 {
+            if let Some(ip) = local {
+                return ip.to_owned();
+            }
+        } else if !advertised.is_empty() {
+            return advertised.to_owned();
+        }
+        self.configured.first().cloned().unwrap_or_default()
     }
 
     fn configure(&mut self, servers: RelayServers) {
@@ -342,6 +350,7 @@ struct Inner {
     mask: Option<Ipv4Network>,
     local_ip: String,
     web_relay: String,
+    advertised_relay: String,
     sk: Option<sign::SecretKey>,
 }
 
@@ -469,12 +478,6 @@ impl RendezvousServer {
                     .unwrap_or_default(),
             )
         };
-        let mut web_relay = get_arg("idesk-web-relay-server").trim().to_owned();
-        if web_relay.is_empty() {
-            // The all-in-one container advertises the TCP side of its bridge
-            // separately from the editable relay pool.
-            web_relay = get_arg("idesk-relay-advertised").trim().to_owned();
-        }
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             webrtc: Default::default(),
@@ -491,7 +494,8 @@ impl RendezvousServer {
                 sk,
                 mask,
                 local_ip,
-                web_relay,
+                web_relay: get_arg("idesk-web-relay-server").trim().to_owned(),
+                advertised_relay: get_arg("idesk-relay-advertised").trim().to_owned(),
             }),
         };
         log::info!("mask: {:?}", rs.inner.mask);
@@ -1395,12 +1399,11 @@ impl RendezvousServer {
             let is_lan = self.is_lan(addr);
             let bridge = transport.uses_bridge(&ph.token);
             let mut relay_server = if bridge {
-                let pool = self.relays();
-                if peer_is_lan && self.inner.web_relay.is_empty() && pool.configured.len() <= 1 {
-                    self.inner.local_ip.clone()
-                } else {
-                    pool.browser_relay(&self.inner.web_relay)
-                }
+                self.relays().browser_relay(
+                    &self.inner.web_relay,
+                    &self.inner.advertised_relay,
+                    peer_is_lan.then_some(self.inner.local_ip.as_str()),
+                )
             } else {
                 self.get_relay_server(addr.ip(), peer_addr.ip())
             };
@@ -2953,15 +2956,19 @@ mod tests {
         assert!(!Transport::WebSocket.uses_bridge("native"));
         assert!(!Transport::Native.uses_bridge("cdw1.browser"));
         let mut pool = RelayPool::default();
-        assert_eq!(pool.browser_relay(""), "");
+        let lan = Some("192.168.1.12");
+        assert_eq!(pool.browser_relay("", "", None), "");
         pool.configure(vec!["a:21117".into(), "b:21117".into()]);
         let initial = pool.configured.clone();
         pool.apply_probe(&initial, vec!["b:21117".into()]);
-        assert_eq!(pool.browser_relay(""), "a:21117");
-        assert_eq!(pool.browser_relay("bridge:22117"), "bridge:22117");
+        assert_eq!(pool.browser_relay("", "", None), "a:21117");
+        assert_eq!(pool.browser_relay("", "auto:21117", None), "auto:21117");
+        assert_eq!(pool.browser_relay("bridge:22117", "auto:21117", lan), "bridge:22117");
         assert_eq!(pool.active.as_slice(), ["b:21117"]);
         pool.configure(vec!["c:21117".into()]);
-        assert_eq!(pool.browser_relay(""), "c:21117");
+        assert_eq!(pool.browser_relay("", "auto:21117", None), "c:21117");
+        assert_eq!(pool.browser_relay("", "auto:21117", lan), "192.168.1.12");
+        assert_eq!(pool.browser_relay("bridge:22117", "auto:21117", None), "bridge:22117");
     }
 
     #[test]

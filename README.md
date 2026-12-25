@@ -115,8 +115,9 @@ When several independent relays are configured, set `IDESK_WEB_RELAY_SERVER`
 on hbbs to the native TCP address of the hbbr behind the browser's
 `/ws/relay` endpoint (for example `relay.example.com:21117`). Keep the
 browser's Origin header on the ID proxy. With no override, the bundled
-server uses the bridge's advertised address and a standalone pool uses
-the first configured relay. Native connections keep rotating across the
+multi-relay server uses the bridge's advertised address and a standalone
+pool uses the first configured relay. Single-relay deployments keep their
+saved address and LAN route. Native connections keep rotating across the
 available pool. A device with a manual relay override must use the same
 hbbr as the bridge.
 

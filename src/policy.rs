@@ -148,6 +148,16 @@ impl Reports {
         }
     }
 
+    fn batch(&mut self) -> Vec<AddrReport> {
+        self.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
+        // There is one sender. Keep each slot until its response arrives so
+        // new IDs cannot fill the queue and displace an in-flight correction.
+        self.pending
+            .iter()
+            .map(|(id, &(ip, seen_at))| AddrReport { id: id.clone(), ip, seen_at })
+            .collect()
+    }
+
     fn finish(&mut self, row: AddrReport, result: Outcome) {
         match result {
             Outcome::Sent => {
@@ -163,9 +173,8 @@ impl Reports {
                     self.sent.insert(row.id, (row.ip, Instant::now()));
                 }
             }
-            Outcome::Retry if self.pending.len() < MAX_PENDING_REPORTS => {
-                // A newer address received during the request takes priority.
-                self.pending.entry(row.id).or_insert((row.ip, row.seen_at));
+            Outcome::Rejected if self.pending.get(&row.id) == Some(&(row.ip, row.seen_at)) => {
+                self.pending.remove(&row.id);
             }
             _ => {}
         }
@@ -606,13 +615,7 @@ struct AddrReport {
 
 async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str) {
     let batch: Vec<_> = match REPORTS.lock() {
-        Ok(mut r) => {
-            r.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
-            r.pending
-                .drain()
-                .map(|(id, (ip, seen_at))| AddrReport { id, ip, seen_at })
-                .collect()
-        }
+        Ok(mut r) => r.batch(),
         Err(_) => return,
     };
     if batch.is_empty() {
@@ -670,27 +673,43 @@ mod tests {
         let a = "192.168.77.20".parse().unwrap();
         let b = "192.168.77.21".parse().unwrap();
         let row = |ip, seen_at| AddrReport { id: "device".into(), ip, seen_at };
-        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry)] {
+        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry), Some(Outcome::Rejected)] {
             let mut reports = Reports::default();
             reports.finish(row(a, 1), Outcome::Sent);
             reports.note("device", a, 2);
             assert!(reports.pending.is_empty());
             reports.note("device", b, 3);
-            if outcome.is_some() {
-                assert_eq!(reports.pending.remove("device"), Some((b, 3)));
-            }
+            let sending = outcome.map(|result| (reports.batch().pop().unwrap(), result));
             reports.note("device", a, 4);
-            if let Some(result) = outcome {
-                reports.finish(row(b, 3), result);
+            if let Some((in_flight, result)) = sending {
+                assert_eq!(in_flight.ip, b);
+                reports.finish(in_flight, result);
             }
             assert_eq!(reports.pending["device"], (a, 4));
             assert!(!reports.sent.contains_key("device"));
-            reports.pending.clear();
             reports.note("device", a, 5);
             reports.finish(row(a, 4), Outcome::Sent);
             assert!(reports.pending.is_empty());
             assert_eq!(reports.sent["device"].0, a);
         }
+    }
+
+    #[test]
+    fn full_lan_queue_keeps_in_flight_slots_and_frees_rejected_rows() {
+        let mut reports = Reports::default();
+        let a = "192.168.77.20".parse().unwrap();
+        let b = "192.168.77.21".parse().unwrap();
+        reports.note("device", b, 1);
+        let sending = reports.batch().pop().unwrap();
+        for n in 0..MAX_PENDING_REPORTS {
+            reports.note(&n.to_string(), b, 1);
+        }
+        reports.note("device", a, 2);
+        reports.finish(sending, Outcome::Sent);
+        assert_eq!(reports.pending.len(), MAX_PENDING_REPORTS);
+        assert_eq!(reports.pending["device"], (a, 2));
+        reports.finish(AddrReport { id: "device".into(), ip: a, seen_at: 2 }, Outcome::Rejected);
+        assert_eq!(reports.pending.len(), MAX_PENDING_REPORTS - 1);
     }
 
     #[test]
