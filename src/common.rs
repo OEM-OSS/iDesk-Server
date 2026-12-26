@@ -166,19 +166,17 @@ const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
 pub(crate) const POLICY_FAIL_CLOSED: &str = "IDESK_POLICY_FAIL_CLOSED";
 pub(crate) const PEER_DATABASE: &str = "./db_v2.sqlite3";
 
-fn sqlite_path(db: &str) -> &Path {
-    let filename = db
-        .strip_prefix("sqlite://")
-        .or_else(|| db.strip_prefix("sqlite:"))
-        .unwrap_or(db);
-    Path::new(filename.split_once('?').map_or(filename, |(name, _)| name))
+fn sqlite_path(db: &str) -> Result<PathBuf> {
+    // The identity check must inspect the same decoded filename SQLx opens.
+    let options: sqlx::sqlite::SqliteConnectOptions = db.parse()?;
+    Ok(options.get_filename().to_owned())
 }
 
 fn check_managed_database(value: &str) -> Result<()> {
     if value.is_empty() {
         return Ok(());
     }
-    let path = sqlite_path(value);
+    let path = sqlite_path(value)?;
     if path != Path::new(PEER_DATABASE)
         && path != Path::new("db_v2.sqlite3")
         && path != std::env::current_dir()?.join("db_v2.sqlite3")
@@ -567,10 +565,10 @@ pub(crate) fn gen_sk_for_db(wait: u64, db: &str) -> ResultType<(String, Option<s
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).context("Failed to open private key"),
     }
-    let db_path = sqlite_path(db);
+    let db_path = sqlite_path(db)?;
     if Path::new(&pub_file).try_exists()?
         || Path::new("policy_snapshot.json").try_exists()?
-        || (db_path.try_exists()? && fs::metadata(db_path)?.len() != 0)
+        || (db_path.try_exists()? && fs::metadata(&db_path)?.len() != 0)
     {
         hbb_common::bail!(
             "Existing server data without id_ed25519. Restore the original private key and verify the data mount before starting."
@@ -1008,6 +1006,7 @@ mod tests {
         }
         fs::write("other.sqlite", b"previous").unwrap();
         assert!(gen_sk_for_db(0, "sqlite://other.sqlite?mode=rw").is_err());
+        assert!(gen_sk_for_db(0, "sqlite://other%2Esqlite?cache=private").is_err());
         assert!(!Path::new(sk_file).exists());
         fs::write(PEER_DATABASE, b"").unwrap();
         let public_key = gen_sk(0).unwrap().0;

@@ -47,6 +47,18 @@ pub const MAX_IP_CHANGES_PER_ID: usize = 128;
 /// record keeps its own copy, and a real ID is far shorter.
 pub const MAX_PEER_ID_LEN: usize = 253;
 
+/// Format untrusted identifiers for a single log line without changing
+/// the actual peer identity or allocating a copy of an oversized field.
+pub(crate) fn peer_id_for_log(id: &str) -> &str {
+    if id.len() > MAX_PEER_ID_LEN {
+        "<oversized>"
+    } else if id.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        "<invalid>"
+    } else {
+        id
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PeerInfo {
     #[serde(default)]
@@ -155,7 +167,7 @@ impl PeerMap {
         pk: Bytes,
         ip: String,
     ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?}", id, addr);
+        log::info!("update_pk {} {:?}", peer_id_for_log(&id), addr);
         // Commit identity to memory only after persistence succeeds. Presence is
         // maintained by the caller separately for UDP and registered streams.
         let guid = peer.read().await.guid.clone();
@@ -361,6 +373,17 @@ mod tests {
     use super::*;
     use hbb_common::tokio;
     use std::time::Duration;
+
+    #[test]
+    fn logged_peer_ids_are_bounded_and_single_line() {
+        let longest = "a".repeat(MAX_PEER_ID_LEN);
+        assert_eq!(peer_id_for_log(&longest), longest.as_str());
+        assert_eq!(peer_id_for_log("办公机-12"), "办公机-12");
+        assert_eq!(peer_id_for_log(&"é".repeat(127)), "<oversized>");
+        for value in ["x\ny", "\r", "\0", "\x1b", "\u{2028}", "\u{2029}"] {
+            assert_eq!(peer_id_for_log(value), "<invalid>");
+        }
+    }
 
     #[tokio::test]
     async fn failed_lookup_does_not_cache_a_new_identity() {
