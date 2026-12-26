@@ -1,7 +1,7 @@
 [package]
 name = "idesk-server"
 autobins = false
-version = "1.5.2"
+version = "1.5.3"
 authors = ["iDesk contributors"]
 license = "AGPL-3.0-only"
 description = "ID and relay services for iDesk."
