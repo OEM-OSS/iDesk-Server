@@ -111,6 +111,16 @@ WebSocket mode. Then put them behind a reverse proxy that sets
 limits and the device policy. See
 [WebSocket desktop clients](#websocket-desktop-clients).
 
+When several independent relays are configured, set `IDESK_WEB_RELAY_SERVER`
+on hbbs to the native TCP address of the hbbr behind the browser's
+`/ws/relay` endpoint (for example `relay.example.com:21117`). Keep the
+browser's Origin header on the ID proxy. With no override, the bundled
+multi-relay server uses the bridge's advertised address and a standalone
+pool uses the first configured relay. Single-relay deployments keep their
+saved address and LAN route. Native connections keep rotating across the
+available pool. A device with a manual relay override must use the same
+hbbr as the bridge.
+
 Use `idesk-utils doctor host` to check the three standard TCP ports.
 Use `idesk-utils doctor host:port` or `idesk-utils doctor [IPv6]:port`
 for a single endpoint. A missing reverse DNS record is informational.

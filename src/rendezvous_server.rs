@@ -204,6 +204,50 @@ type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Native,
+    WebSocket,
+    Browser,
+}
+
+impl Transport {
+    fn uses_bridge(self, token: &str) -> bool {
+        // Origin is a routing hint only. A proxy may strip it, so also
+        // recognise the console's existing browser and guest tickets.
+        self == Self::Browser
+            || (self == Self::WebSocket && policy::has_web_ticket_prefix(token))
+    }
+}
+
+// DNS is a reachability signal, not part of the saved configuration. Keep the
+// original order for the browser bridge even when a probe cannot resolve a host.
+fn relay_endpoints(value: &str) -> RelayServers {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|endpoint| {
+            if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+                return addr.port() != 0;
+            }
+            let host = match endpoint.split_once(':') {
+                Some((name, port)) if port.parse::<u16>().unwrap_or(0) > 0 => name,
+                Some(_) => return false,
+                None => *endpoint,
+            };
+            let name = host.strip_suffix('.').unwrap_or(host);
+            !name.is_empty()
+                && name.len() <= 253
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 #[derive(Default)]
 struct RelayPool {
     configured: Arc<RelayServers>,
@@ -211,6 +255,24 @@ struct RelayPool {
 }
 
 impl RelayPool {
+    fn browser_relay(&self, bridge: &str, advertised: &str, local: Option<&str>) -> String {
+        // The browser always opens one configured WSS endpoint. A probe may
+        // reorder the native pool, but cannot move that endpoint to a new hbbr.
+        if !bridge.is_empty() {
+            return bridge.to_owned();
+        }
+        // A single saved relay can be a more specific route to the same
+        // process than the address derived from the container's APP_URL.
+        if self.configured.len() <= 1 {
+            if let Some(ip) = local {
+                return ip.to_owned();
+            }
+        } else if !advertised.is_empty() {
+            return advertised.to_owned();
+        }
+        self.configured.first().cloned().unwrap_or_default()
+    }
+
     fn configure(&mut self, servers: RelayServers) {
         self.configured = Arc::new(servers);
         self.active = self.configured.clone();
@@ -315,6 +377,8 @@ struct Inner {
     software_url: String,
     mask: Option<Ipv4Network>,
     local_ip: String,
+    web_relay: String,
+    advertised_relay: String,
     sk: Option<sign::SecretKey>,
 }
 
@@ -458,6 +522,8 @@ impl RendezvousServer {
                 sk,
                 mask,
                 local_ip,
+                web_relay: get_arg("idesk-web-relay-server").trim().to_owned(),
+                advertised_relay: get_arg("idesk-relay-advertised").trim().to_owned(),
             }),
         };
         log::info!("mask: {:?}", rs.inner.mask);
@@ -598,7 +664,10 @@ impl RendezvousServer {
                                 log::debug!("UDP send to {} failed: {}", addr, err);
                             }
                         }
-                        Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+                        Data::RelayServers0(rs) => {
+                            self.parse_relay_servers(&rs);
+                            timer_check_relay.reset_immediately();
+                        }
                         Data::RelayProbe(source, rs) => { self.relays().apply_probe(&source, rs); }
                     }
                 }
@@ -934,8 +1003,9 @@ impl RendezvousServer {
         addr: SocketAddr,
         peer_ip: IpAddr,
         key: &str,
-        ws: bool,
+        transport: Transport,
     ) -> bool {
+        let ws = transport != Transport::Native;
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(mut ph)) => {
@@ -952,7 +1022,7 @@ impl RendezvousServer {
                         }
                     }
                     allow_err!(
-                        self.handle_tcp_punch_hole_request(addr, peer_ip, ph, key, ws)
+                        self.handle_tcp_punch_hole_request(addr, peer_ip, ph, key, transport)
                             .await
                     );
                     return true;
@@ -1285,8 +1355,9 @@ impl RendezvousServer {
         peer_ip: IpAddr,
         ph: PunchHoleRequest,
         key: &str,
-        ws: bool,
+        transport: Transport,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
+        let ws = transport != Transport::Native;
         let mut ph = ph;
         let webrtc_offer = std::mem::take(&mut ph.webrtc_sdp_offer);
         if !key.is_empty() && ph.licence_key != key {
@@ -1357,9 +1428,18 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
-            let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
+            let bridge = transport.uses_bridge(&ph.token);
+            let mut relay_server = if bridge {
+                self.relays().browser_relay(
+                    &self.inner.web_relay,
+                    &self.inner.advertised_relay,
+                    peer_is_lan.then_some(self.inner.local_ip.as_str()),
+                )
+            } else {
+                self.get_relay_server(addr.ip(), peer_addr.ip())
+            };
             if ws || peer_ws || ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
-                if peer_is_lan {
+                if peer_is_lan && !bridge {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
@@ -1751,11 +1831,11 @@ impl RendezvousServer {
         peer_ip: IpAddr,
         ph: PunchHoleRequest,
         key: &str,
-        ws: bool,
+        transport: Transport,
     ) -> ResultType<()> {
         let target = ph.id.clone();
         let (msg, to_addr) = self
-            .handle_punch_hole_request(addr, peer_ip, ph, key, ws)
+            .handle_punch_hole_request(addr, peer_ip, ph, key, transport)
             .await?;
         if to_addr.is_some() {
             self.send_to_peer(&target, msg).await?;
@@ -1773,7 +1853,7 @@ impl RendezvousServer {
         key: &str,
     ) -> ResultType<()> {
         let (msg, to_addr) = self
-            .handle_punch_hole_request(addr, addr.ip(), ph, key, false)
+            .handle_punch_hole_request(addr, addr.ip(), ph, key, Transport::Native)
             .await?;
         self.tx.send(Data::Msg(
             msg.into(),
@@ -1829,8 +1909,12 @@ impl RendezvousServer {
     }
 
     fn parse_relay_servers(&self, relay_servers: &str) {
-        let rs = get_servers(relay_servers, "relay-servers");
-        self.relays().configure(rs);
+        let configured = relay_endpoints(relay_servers);
+        log::info!("relay-servers={:?}", configured);
+        // Never resolve host names on the signalling loop. The first timer
+        // tick (also requested after a settings change) probes the new pool.
+        // A single endpoint needs no local lookup: it is advertised as-is.
+        self.relays().configure(configured);
     }
 
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
@@ -2083,9 +2167,15 @@ impl RendezvousServer {
         // trusted reverse proxy names. Registration, rate limits and the
         // access policy all use this one address.
         let mut effective_addr = try_into_v4(addr);
+        let mut transport = Transport::Native;
         let (mut writer, mut reader, mut exchange_sk) = if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |request: &Request, response: Response| {
+                transport = if request.headers().contains_key("origin") {
+                    Transport::Browser
+                } else {
+                    Transport::WebSocket
+                };
                 effective_addr.set_ip(client_ip(addr.ip(), request.headers()));
                 Ok(response)
             };
@@ -2198,7 +2288,7 @@ impl RendezvousServer {
                         if let (Some(old), Some(new)) = (&bound, &registering) {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
-                        let keep = self.handle_tcp(&bytes, &mut sink, connection.addr, peer_ip, key, ws).await;
+                        let keep = self.handle_tcp(&bytes, &mut sink, connection.addr, peer_ip, key, transport).await;
                         if let Some(id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(&id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
@@ -2384,27 +2474,23 @@ impl RendezvousServer {
 }
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
-    let mut futs = Vec::new();
-    let rs = Arc::new(Mutex::new(Vec::new()));
-    for x in rs0.iter() {
-        let mut host = x.to_owned();
-        if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
+    let checks = rs0.iter().map(|endpoint| {
+        let host = if endpoint.contains(':') {
+            endpoint.clone()
+        } else {
+            format!("{}:{}", endpoint, config::RELAY_PORT)
+        };
+        async move {
+            // FramedStream limits each connect, but not the preceding DNS
+            // lookup. Bound the entire probe, including all address families.
+            let probe = FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT);
+            matches!(timeout(CHECK_RELAY_TIMEOUT, probe).await, Ok(Ok(_)))
         }
-        let rs = rs.clone();
-        let x = x.clone();
-        futs.push(tokio::spawn(async move {
-            if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok()
-            {
-                rs.lock().await.push(x);
-            }
-        }));
-    }
-    join_all(futs).await;
-    log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
+    });
+    let reachable = join_all(checks).await;
+    let rs: Vec<_> = rs0.iter().zip(reachable)
+        .filter_map(|(endpoint, ok)| ok.then(|| endpoint.clone()))
+        .collect();
     if !rs.is_empty() {
         tx.send(Data::RelayProbe(rs0, rs)).ok();
     }
@@ -2892,6 +2978,63 @@ mod key_exchange_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_pairing_follows_the_bridge_instead_of_probe_order() {
+        assert!(Transport::Browser.uses_bridge(""));
+        assert!(Transport::WebSocket.uses_bridge("cdw1.browser"));
+        assert!(Transport::WebSocket.uses_bridge("cdw2.guest"));
+        assert!(!Transport::WebSocket.uses_bridge("native"));
+        assert!(!Transport::Native.uses_bridge("cdw1.browser"));
+        let mut pool = RelayPool::default();
+        let lan = Some("192.168.1.12");
+        assert_eq!(pool.browser_relay("", "", None), "");
+        pool.configure(vec!["a:21117".into(), "b:21117".into()]);
+        let initial = pool.configured.clone();
+        pool.apply_probe(&initial, vec!["b:21117".into()]);
+        assert_eq!(pool.browser_relay("", "", None), "a:21117");
+        assert_eq!(pool.browser_relay("", "auto:21117", None), "auto:21117");
+        assert_eq!(pool.browser_relay("bridge:22117", "auto:21117", lan), "bridge:22117");
+        assert_eq!(pool.active.as_slice(), ["b:21117"]);
+        pool.configure(vec!["c:21117".into()]);
+        assert_eq!(pool.browser_relay("", "auto:21117", None), "c:21117");
+        assert_eq!(pool.browser_relay("", "auto:21117", lan), "192.168.1.12");
+        assert_eq!(pool.browser_relay("bridge:22117", "auto:21117", None), "bridge:22117");
+    }
+
+    #[test]
+    fn unavailable_first_relay_stays_configured_and_can_recover() {
+        let mut pool = RelayPool::default();
+        pool.configure(relay_endpoints("a.invalid:21117, b.invalid, ,bad:0,bad:65536"));
+        let saved = pool.configured.clone();
+        assert_eq!(saved.as_slice(), ["a.invalid:21117", "b.invalid"]);
+        pool.apply_probe(&saved, vec!["b.invalid".into()]);
+        assert_eq!(pool.active.as_slice(), ["b.invalid"]);
+        assert_eq!(pool.browser_relay("", "", None), "a.invalid:21117");
+        assert_eq!(pool.browser_relay("", "bridge:21117", None), "bridge:21117");
+        pool.apply_probe(&saved, saved.as_ref().clone());
+        assert_eq!(pool.active.as_ref(), saved.as_ref());
+        assert_eq!(
+            relay_endpoints("relay_node, [::1]:21117, host bad,https://x,127.0.0.1:21117"),
+            vec!["relay_node", "[::1]:21117", "127.0.0.1:21117"]
+        );
+    }
+
+    #[hbb_common::tokio::test]
+    async fn probe_includes_reachable_relays_without_reordering_the_bridge() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = vec![a.local_addr().unwrap().to_string(), b.local_addr().unwrap().to_string()];
+        let mut pool = RelayPool::default();
+        pool.configure(endpoints.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        check_relay_servers(pool.configured.clone(), tx).await;
+        let Some(Data::RelayProbe(source, reachable)) = rx.recv().await else {
+            panic!("missing probe result");
+        };
+        assert!(Arc::ptr_eq(&pool.configured, &source));
+        assert_eq!(reachable, endpoints);
+    }
 
     #[test]
     fn stale_probes_cannot_replace_a_reconfigured_relay_list() {

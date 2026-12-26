@@ -38,6 +38,7 @@ const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 const REG_WINDOW: Duration = Duration::from_secs(30);
 /// Report an unchanged LAN address again only after this long.
 const LOCAL_ADDR_RESEND: Duration = Duration::from_secs(600);
+const UNREGISTERED_RETRY: u64 = 30;
 const MAX_PENDING_REPORTS: usize = 5000;
 const MAX_SENT_REPORTS: usize = 10_000;
 const TICKET_PREFIX: &str = "cdw1";
@@ -131,21 +132,98 @@ struct Seen {
 struct Reports {
     pending: HashMap<String, (IpAddr, u64)>,
     sent: HashMap<String, (IpAddr, Instant)>,
+    // Unknown IDs must not occupy the delivery slots for known devices.
+    // Value is (address, original observation, next attempt).
+    deferred: HashMap<String, (IpAddr, u64, u64)>,
 }
 
 impl Reports {
+    fn note(&mut self, id: &str, ip: IpAddr, seen_at: u64) {
+        if let Some((previous, time)) = self.sent.get(id) {
+            if *previous == ip && time.elapsed() < LOCAL_ADDR_RESEND {
+                return;
+            }
+        }
+        if let Some((waiting, seen, _)) = self.deferred.get_mut(id) {
+            *seen = (*seen).max(seen_at);
+            if *waiting == ip {
+                return;
+            }
+            *waiting = ip;
+        }
+        if self.pending.len() < MAX_PENDING_REPORTS || self.pending.contains_key(id) {
+            self.deferred.remove(id);
+            // Once B is queued or in flight, a return to A is new information,
+            // even if the console acknowledged A less than ten minutes ago.
+            self.sent.remove(id);
+            self.pending.insert(id.to_owned(), (ip, seen_at));
+        }
+    }
+
+    fn next_flush_delay(&self, interval: Duration) -> Duration {
+        // A device may have waited a full policy interval before its first
+        // report. Waiting another 300s can expire it before its first retry.
+        if self.deferred.is_empty() {
+            interval
+        } else {
+            interval.min(Duration::from_secs(UNREGISTERED_RETRY))
+        }
+    }
+
+    fn batch(&mut self) -> Vec<AddrReport> {
+        self.batch_at(now_secs())
+    }
+
+    fn batch_at(&mut self, now: u64) -> Vec<AddrReport> {
+        let pending = &mut self.pending;
+        self.deferred.retain(|id, value| {
+            let (ip, seen, due) = *value;
+            if now.saturating_sub(seen) >= LOCAL_ADDR_RESEND.as_secs() {
+                return false;
+            }
+            if now < due || pending.len() >= MAX_PENDING_REPORTS {
+                return true;
+            }
+            pending.entry(id.clone()).or_insert((ip, seen));
+            false
+        });
+        self.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
+        // There is one sender. Keep each slot until its response arrives so
+        // new IDs cannot fill the queue and displace an in-flight correction.
+        self.pending
+            .iter()
+            .map(|(id, &(ip, seen_at))| AddrReport { id: id.clone(), ip, seen_at })
+            .collect()
+    }
+
     fn finish(&mut self, row: AddrReport, result: Outcome) {
         match result {
             Outcome::Sent => {
+                if let Some((newer, _)) = self.pending.get(&row.id) {
+                    if *newer != row.ip {
+                        return;
+                    }
+                    self.pending.remove(&row.id);
+                }
                 // At capacity an uncached ID may be reported again. Avoid
                 // discarding new addresses just to keep deduplication state.
                 if self.sent.len() < MAX_SENT_REPORTS || self.sent.contains_key(&row.id) {
                     self.sent.insert(row.id, (row.ip, Instant::now()));
                 }
             }
-            Outcome::Retry if self.pending.len() < MAX_PENDING_REPORTS => {
-                // A newer address received during the request takes priority.
-                self.pending.entry(row.id).or_insert((row.ip, row.seen_at));
+            Outcome::Unregistered => {
+                if let Some(&(ip, seen)) = self.pending.get(&row.id) {
+                    if ip != row.ip {
+                        return;
+                    }
+                    self.pending.remove(&row.id);
+                    if self.deferred.len() < MAX_PENDING_REPORTS {
+                        self.deferred.insert(row.id, (ip, seen, now_secs() + UNREGISTERED_RETRY));
+                    }
+                }
+            }
+            Outcome::Rejected if self.pending.get(&row.id) == Some(&(row.ip, row.seen_at)) => {
+                self.pending.remove(&row.id);
             }
             _ => {}
         }
@@ -242,6 +320,11 @@ fn prune_seen() {
     });
     let Seen { by_ip, by_id } = &mut *seen;
     by_id.retain(|id, ip| by_ip.get(ip).map_or(false, |ids| ids.contains_key(id)));
+}
+
+/// Routing hint only. Authorization always goes through check_initiator.
+pub(crate) fn has_web_ticket_prefix(token: &str) -> bool {
+    matches!(token.split_once('.'), Some((TICKET_PREFIX | BOUND_TICKET_PREFIX, _)))
 }
 
 /// A console-signed ticket for its own web client, for a session to `target`.
@@ -358,14 +441,7 @@ pub fn note_local_addr(id: &str, local_addr: SocketAddr, from: IpAddr) {
         return;
     }
     let Ok(mut reports) = REPORTS.lock() else { return };
-    if let Some((ip, tm)) = reports.sent.get(id) {
-        if *ip == lan && tm.elapsed() < LOCAL_ADDR_RESEND {
-            return;
-        }
-    }
-    if reports.pending.len() < MAX_PENDING_REPORTS || reports.pending.contains_key(id) {
-        reports.pending.insert(id.to_owned(), (lan, now_secs()));
-    }
+    reports.note(id, lan, now_secs());
 }
 
 /// One line for the `policy` admin command.
@@ -490,7 +566,8 @@ async fn run(url: String, secret: String, every: Duration) {
     let report_secret = secret.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(every).await;
+            let delay = REPORTS.lock().map(|r| r.next_flush_delay(every)).unwrap_or(every);
+            tokio::time::sleep(delay).await;
             flush_addresses(&reporter, &endpoint, &report_secret).await;
         }
     });
@@ -500,7 +577,7 @@ async fn run(url: String, secret: String, every: Duration) {
     let mut pending = None;
     let mut write_failed = false;
     loop {
-        match pull(&client, &url, &secret, &mut pending).await {
+        match pull(&client, &url, &secret, every, &mut pending).await {
             Ok(()) => {
                 if failing {
                     log::info!("Console link: reachable again");
@@ -539,11 +616,14 @@ async fn pull(
     client: &reqwest::Client,
     url: &str,
     secret: &str,
+    every: Duration,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
     let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
     let mut req = client
         .get(format!("{url}/api/server/policy"))
+        // Diagnostic hint only. Older consoles ignore this header.
+        .header("X-IDesk-Policy-Interval", every.as_secs().to_string())
         .bearer_auth(secret);
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
@@ -588,13 +668,7 @@ struct AddrReport {
 
 async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str) {
     let batch: Vec<_> = match REPORTS.lock() {
-        Ok(mut r) => {
-            r.sent.retain(|_, (_, time)| time.elapsed() < LOCAL_ADDR_RESEND);
-            r.pending
-                .drain()
-                .map(|(id, (ip, seen_at))| AddrReport { id, ip, seen_at })
-                .collect()
-        }
+        Ok(mut r) => r.batch(),
         Err(_) => return,
     };
     if batch.is_empty() {
@@ -645,6 +719,93 @@ mod tests {
             let mode = std::fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn returning_lan_address_supersedes_queued_and_in_flight_changes() {
+        let a = "192.168.77.20".parse().unwrap();
+        let b = "192.168.77.21".parse().unwrap();
+        let row = |ip, seen_at| AddrReport { id: "device".into(), ip, seen_at };
+        for outcome in [None, Some(Outcome::Sent), Some(Outcome::Retry), Some(Outcome::Rejected), Some(Outcome::Unregistered)] {
+            let mut reports = Reports::default();
+            reports.finish(row(a, 1), Outcome::Sent);
+            reports.note("device", a, 2);
+            assert!(reports.pending.is_empty());
+            reports.note("device", b, 3);
+            let sending = outcome.map(|result| (reports.batch().pop().unwrap(), result));
+            reports.note("device", a, 4);
+            if let Some((in_flight, result)) = sending {
+                assert_eq!(in_flight.ip, b);
+                reports.finish(in_flight, result);
+            }
+            assert_eq!(reports.pending["device"], (a, 4));
+            assert!(!reports.sent.contains_key("device"));
+            reports.note("device", a, 5);
+            reports.finish(row(a, 4), Outcome::Sent);
+            assert!(reports.pending.is_empty());
+            assert_eq!(reports.sent["device"].0, a);
+        }
+    }
+
+    #[test]
+    fn full_lan_queue_keeps_in_flight_slots_and_frees_rejected_rows() {
+        let mut reports = Reports::default();
+        let a = "192.168.77.20".parse().unwrap();
+        let b = "192.168.77.21".parse().unwrap();
+        reports.note("device", b, 1);
+        let sending = reports.batch().pop().unwrap();
+        for n in 0..MAX_PENDING_REPORTS {
+            reports.note(&n.to_string(), b, 1);
+        }
+        reports.note("device", a, 2);
+        reports.finish(sending, Outcome::Sent);
+        assert_eq!(reports.pending.len(), MAX_PENDING_REPORTS);
+        assert_eq!(reports.pending["device"], (a, 2));
+        reports.finish(AddrReport { id: "device".into(), ip: a, seen_at: 2 }, Outcome::Rejected);
+        assert_eq!(reports.pending.len(), MAX_PENDING_REPORTS - 1);
+    }
+
+    #[test]
+    fn early_lan_report_retries_without_a_second_observation_and_expires() {
+        let mut reports = Reports::default();
+        let ip: IpAddr = "192.168.0.8".parse().unwrap();
+        let seen = now_secs();
+        reports.note("new", ip, seen);
+        let row = reports.batch_at(seen).pop().unwrap();
+        reports.finish(row, Outcome::Unregistered);
+        assert!(reports.pending.is_empty() && reports.sent.is_empty());
+        let due = reports.deferred["new"].2;
+        assert!(reports.batch_at(due - 1).is_empty());
+        let retry = reports.batch_at(due).pop().unwrap();
+        assert_eq!(retry.seen_at, seen);
+        reports.finish(retry, Outcome::Sent);
+        assert_eq!(reports.sent["new"].0, ip);
+        reports.note("unknown", ip, seen);
+        let row = reports.batch_at(seen).pop().unwrap();
+        reports.finish(row, Outcome::Unregistered);
+        assert!(reports.batch_at(seen + LOCAL_ADDR_RESEND.as_secs()).is_empty());
+        assert!(reports.deferred.is_empty());
+    }
+
+    #[test]
+    fn slow_policy_poll_does_not_expire_the_first_lan_retry() {
+        let mut reports = Reports::default();
+        let policy = Duration::from_secs(300);
+        let seen = now_secs() - policy.as_secs();
+        let ip = "192.168.0.8".parse().unwrap();
+        reports.note("early", ip, seen);
+        assert_eq!(reports.next_flush_delay(policy), policy);
+        let first = reports.batch_at(seen + policy.as_secs()).pop().unwrap();
+        reports.finish(first, Outcome::Unregistered);
+
+        let delay = reports.next_flush_delay(policy);
+        assert_eq!(delay.as_secs(), UNREGISTERED_RETRY);
+        assert_eq!(reports.next_flush_delay(Duration::from_secs(5)).as_secs(), 5);
+        let retry_at = now_secs() + delay.as_secs();
+        let retry = reports.batch_at(retry_at).pop().unwrap();
+        assert_eq!((retry.ip, retry.seen_at), (ip, seen));
+        reports.finish(retry, Outcome::Sent);
+        assert_eq!(reports.next_flush_delay(policy), policy);
     }
 
     #[test]

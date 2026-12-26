@@ -53,6 +53,8 @@ accepts 1–65533 and takes precedence over the shared setting.
 
 ---
 
+For multiple relays, hbbs keeps the configured order even during DNS outages. Probes update the available native routes. Set `IDESK_WEB_RELAY_SERVER` to the TCP endpoint of the relay behind the browser bridge if it differs from the default.
+
 ## `idesk-hbbr` — relay server
 
 | Variable | CLI flag | Default | Description |
@@ -73,7 +75,7 @@ only to `idesk-hbbs`.
 |---|---|---|
 | `IDESK_CONSOLE_URL` | `CORTENDESK_CONSOLE_URL` | Base URL the service uses to reach iDesk Web |
 | `IDESK_SERVER_SECRET` | `CORTENDESK_SERVER_SECRET` | Shared secret configured on the console |
-| `IDESK_POLICY_INTERVAL` | `CORTENDESK_POLICY_INTERVAL` | Seconds between policy fetches, default `5`, range 1 to 300 |
+| `IDESK_POLICY_INTERVAL` | `CORTENDESK_POLICY_INTERVAL` | Seconds between policy fetches, default `5`, range 1 to 300. Sent in `X-IDesk-Policy-Interval` so the console can adjust the stale indicator. |
 | `IDESK_POLICY_FAIL_CLOSED` | — | Use `Y` to block new session requests until an approved-only cache or a live policy is available. Standalone default is `N`. |
 
 With `IDESK_POLICY_FAIL_CLOSED=Y`, both URL and secret are required.

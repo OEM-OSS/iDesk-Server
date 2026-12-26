@@ -16,6 +16,7 @@ pub(crate) fn valid_field(value: &str, max: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Sent,
+    Unregistered,
     Rejected,
     Retry,
 }
@@ -32,7 +33,22 @@ pub(crate) async fn send<T: serde::Serialize + Sync>(
             .post(endpoint)
             .bearer_auth(secret)
             .json(&serde_json::json!({ (field): &rows[range] }));
-        async move { request.send().await.ok().map(|r| r.status()) }
+        async move {
+            let response = request.send().await.ok()?;
+            // Optional batch-relative positions. Older consoles only
+            // acknowledge the batch; relay reports never use this extension.
+            let missing = if field == "addrs" {
+                response.headers().get("x-idesk-unregistered")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some((response.status(), missing))
+        }
     })
     .await;
     let rejected = outcomes.iter().filter(|&&o| o == Outcome::Rejected).count();
@@ -46,7 +62,7 @@ pub(crate) async fn send<T: serde::Serialize + Sync>(
 // dropping it. Stop on network, authentication, rate limit or server errors.
 async fn deliver<F>(count: usize, mut post: impl FnMut(Range<usize>) -> F) -> Vec<Outcome>
 where
-    F: Future<Output = Option<StatusCode>>,
+    F: Future<Output = Option<(StatusCode, Vec<usize>)>>,
 {
     let mut outcomes = vec![Outcome::Retry; count];
     let mut budget = MAX_REQUESTS;
@@ -58,8 +74,16 @@ where
             }
             budget -= 1;
             match post(range.clone()).await {
-                Some(status) if status.is_success() => outcomes[range].fill(Outcome::Sent),
-                Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) => {
+                Some((status, missing)) if status.is_success() => {
+                    let batch = &mut outcomes[range];
+                    batch.fill(Outcome::Sent);
+                    for index in missing {
+                        if let Some(row) = batch.get_mut(index) {
+                            *row = Outcome::Unregistered;
+                        }
+                    }
+                }
+                Some((StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _)) => {
                     if range.len() == 1 {
                         outcomes[range.start] = Outcome::Rejected;
                     } else {
@@ -86,7 +110,7 @@ mod tests {
         let mut posted = Vec::new();
         let results = deliver(5000, |range| {
             posted.push(range.len());
-            ready(Some(StatusCode::OK))
+            ready(Some((StatusCode::OK, vec![])))
         })
         .await;
         assert_eq!(posted, vec![500; 10]);
@@ -94,10 +118,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unregistered_positions_are_relative_to_each_successful_sub_batch() {
+        let results = deliver(503, |range| {
+            ready(Some(match range.len() {
+                3 => (StatusCode::UNPROCESSABLE_ENTITY, vec![]),
+                2 => (StatusCode::OK, vec![0, usize::MAX]),
+                _ => (StatusCode::OK, vec![]),
+            }))
+        }).await;
+        let mut expected = vec![Outcome::Sent; 503];
+        expected[501] = Outcome::Unregistered;
+        assert_eq!(results, expected);
+    }
+
+    #[tokio::test]
     async fn validation_failure_isolates_only_the_bad_row() {
         for error in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
             let results = deliver(501, |range| {
-                ready(Some(if range.contains(&249) { error } else { StatusCode::OK }))
+                ready(Some((if range.contains(&249) { error } else { StatusCode::OK }, vec![])))
             })
             .await;
             let mut expected = vec![Outcome::Sent; 501];
@@ -111,7 +149,7 @@ mod tests {
         for error in [None, Some(StatusCode::UNAUTHORIZED), Some(StatusCode::TOO_MANY_REQUESTS),
             Some(StatusCode::SERVICE_UNAVAILABLE)] {
             let results = deliver(1001, |range| {
-                ready(if range.start == 0 { Some(StatusCode::OK) } else { error })
+                ready((if range.start == 0 { Some(StatusCode::OK) } else { error }).map(|s| (s, vec![])))
             })
             .await;
             assert_eq!(&results[..500], &[Outcome::Sent; 500]);
@@ -124,7 +162,7 @@ mod tests {
         let mut calls = 0;
         let results = deliver(500, |_| {
             calls += 1;
-            ready(Some(StatusCode::UNPROCESSABLE_ENTITY))
+            ready(Some((StatusCode::UNPROCESSABLE_ENTITY, vec![])))
         })
         .await;
         assert_eq!(calls, MAX_REQUESTS);
