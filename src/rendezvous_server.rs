@@ -51,6 +51,7 @@ use hbb_common::{
         io::AsyncReadExt,
         net::{TcpListener, TcpStream},
         sync::{mpsc, Mutex},
+        task::JoinSet,
         time::{interval, Duration},
     },
     tokio_util::codec::Framed,
@@ -201,6 +202,10 @@ impl RegistrationLocks {
 
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
+// Count both running registrations and unsent replies. A full set is
+// backpressure, not a reason to stop servicing heartbeats and accepts.
+const MAX_UDP_REGISTRATIONS: usize = 64;
+type UdpRegistrations = JoinSet<(SocketAddr, register_pk_response::Result)>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 
@@ -586,11 +591,14 @@ impl RendezvousServer {
             });
         };
         let main_task = async move {
+            // Listener replacement must not cancel an in-flight database write.
+            let mut registrations = UdpRegistrations::new();
             loop {
                 log::info!("Start");
                 match rs
                     .io_loop(
                         &mut rx,
+                        &mut registrations,
                         &mut listener,
                         &mut listener2,
                         &mut listener3,
@@ -633,6 +641,7 @@ impl RendezvousServer {
     async fn io_loop(
         &mut self,
         rx: &mut Receiver,
+        registrations: &mut UdpRegistrations,
         listener: &mut TcpListener,
         listener2: &mut TcpListener,
         listener3: &mut TcpListener,
@@ -655,6 +664,16 @@ impl RendezvousServer {
                         tokio::spawn(async move {
                             check_relay_servers(rs, tx).await;
                         });
+                    }
+                }
+                Some(reply) = registrations.join_next(), if !registrations.is_empty() => {
+                    match reply {
+                        Ok((addr, result)) => {
+                            if let Err(err) = send_rk_res(socket, addr, result).await {
+                                log::debug!("UDP registration reply to {addr} failed: {err}");
+                            }
+                        }
+                        Err(err) => log::error!("UDP registration failed: {err}"),
                     }
                 }
                 Some(data) = rx.recv() => {
@@ -680,7 +699,7 @@ impl RendezvousServer {
                             if !is_unicast_source(addr) {
                                 continue;
                             }
-                            if let Err(err) = self.handle_udp(&bytes, addr, socket, key).await {
+                            if let Err(err) = self.handle_udp(&bytes, addr, socket, registrations).await {
                                 log::debug!("UDP reply to {} failed: {}", addr, err);
                             }
                         }
@@ -751,7 +770,7 @@ impl RendezvousServer {
         bytes: &BytesMut,
         addr: SocketAddr,
         socket: &mut FramedSocket,
-        key: &str,
+        registrations: &mut UdpRegistrations,
     ) -> ResultType<()> {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
@@ -775,8 +794,9 @@ impl RendezvousServer {
                     if rk.uuid.is_empty() || rk.pk.is_empty() {
                         return Ok(());
                     }
-                    let result = self.register_pk(rk, addr, None).await;
-                    send_rk_res(socket, addr, result).await?;
+                    if let Err(result) = self.start_udp_registration(rk, addr, registrations).await {
+                        send_rk_res(socket, addr, result).await?;
+                    }
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
@@ -847,38 +867,67 @@ impl RendezvousServer {
         Ok(())
     }
 
-    async fn register_pk(
-        &mut self,
-        rk: RegisterPk,
+    async fn validate_registration(
+        &self,
+        rk: &RegisterPk,
         addr: SocketAddr,
-        connection: Option<&Connection>,
-    ) -> register_pk_response::Result {
+    ) -> Result<(), register_pk_response::Result> {
         if !(1..=MAX_DEVICE_UUID_LEN).contains(&rk.uuid.len())
             || rk.pk.len() != sign::PUBLICKEYBYTES
         {
-            return register_pk_response::Result::INVALID_ID_FORMAT;
+            return Err(register_pk_response::Result::INVALID_ID_FORMAT);
         }
         if rk.id.len() < 6 || rk.id.len() > MAX_PEER_ID_LEN {
-            return UUID_MISMATCH;
+            return Err(UUID_MISMATCH);
         }
-        // One registration per ID at a time, so two cannot both claim an
-        // empty identity. Other IDs are not held up. The UDP loop never waits:
-        // if this ID is being registered elsewhere it answers TOO_FREQUENT and
-        // the client retries.
+        // Charge each valid request once, before a UDP task or ID lock is reserved.
+        if !self.check_ip_blocker(&norm_ip(addr.ip()).to_string(), &rk.id).await {
+            return Err(TOO_FREQUENT);
+        }
+        Ok(())
+    }
+
+    async fn start_udp_registration(
+        &self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+        registrations: &mut UdpRegistrations,
+    ) -> Result<(), register_pk_response::Result> {
+        self.validate_registration(&rk, addr).await?;
+        if registrations.len() >= MAX_UDP_REGISTRATIONS {
+            return Err(TOO_FREQUENT);
+        }
+        // Reserve the ID before spawning. A repeat datagram must not race
+        // the first registration or queue behind release-id and stream users.
         let lock = self.registration_locks.get(&rk.id);
-        let guard = if connection.is_some() {
-            lock.clone().lock_owned().await
-        } else {
-            match lock.clone().try_lock_owned() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    self.registration_locks.release(&rk.id, lock);
-                    return TOO_FREQUENT;
-                }
-            }
+        let Ok(guard) = lock.clone().try_lock_owned() else {
+            self.registration_locks.release(&rk.id, lock);
+            return Err(TOO_FREQUENT);
         };
+        let mut server = self.clone();
+        registrations.spawn(async move {
+            let id = rk.id.clone();
+            let result = server.register_pk_locked(rk, addr, None).await;
+            drop(guard);
+            server.registration_locks.release(&id, lock);
+            (addr, result)
+        });
+        Ok(())
+    }
+
+    async fn register_stream(
+        &mut self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+        connection: &Connection,
+    ) -> register_pk_response::Result {
+        if let Err(result) = self.validate_registration(&rk, addr).await {
+            return result;
+        }
         let id = rk.id.clone();
-        let result = self.register_pk_locked(rk, addr, connection).await;
+        let lock = self.registration_locks.get(&id);
+        let guard = lock.clone().lock_owned().await;
+        let result = self.register_pk_locked(rk, addr, Some(connection)).await;
         drop(guard);
         self.registration_locks.release(&id, lock);
         result
@@ -895,9 +944,6 @@ impl RendezvousServer {
         // receive the same IPv4 client as TCP under an IPv4-mapped address.
         let client_ip = norm_ip(addr.ip());
         let ip = client_ip.to_string();
-        if !self.check_ip_blocker(&ip, &id).await {
-            return TOO_FREQUENT;
-        }
         let peer = match self.pm.get_or(&id).await {
             Ok(peer) => peer,
             Err(err) => {
@@ -1142,7 +1188,7 @@ impl RendezvousServer {
                         Some(Sink::Queued(connection)) => connection.clone(),
                         _ => return false,
                     };
-                    let res = self.register_pk(rk, addr, Some(&connection)).await;
+                    let res = self.register_stream(rk, addr, &connection).await;
                     let mut msg_out = RendezvousMessage::new();
                     msg_out.set_register_pk_response(RegisterPkResponse {
                         result: res.into(),
@@ -1442,20 +1488,20 @@ impl RendezvousServer {
             } else {
                 self.get_relay_server(addr.ip(), peer_addr.ip())
             };
-            if ws || peer_ws || ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+            let skip_lan = ws || peer_ws || ph.force_relay;
+            let relay_forced = skip_lan
+                || ALWAYS_USE_RELAY.load(Ordering::SeqCst)
+                || (peer_is_lan ^ is_lan);
+            if relay_forced {
                 if peer_is_lan && !bridge {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
-            let relay_forced = ws
-                || peer_ws
-                || ALWAYS_USE_RELAY.load(Ordering::SeqCst)
-                || (peer_is_lan ^ is_lan)
-                || ph.force_relay;
-            let same_intranet: bool = !ws
-                && !peer_ws
+            // ALWAYS_USE_RELAY still permits native LAN discovery. An explicit
+            // client request must reach the device in PunchHole instead.
+            let same_intranet = !skip_lan
                 && (peer_is_lan && is_lan || {
                     // Stream connections are keyed v4; UDP peers on a
                     // dual-stack socket may still be v4-mapped.
@@ -1507,6 +1553,9 @@ impl RendezvousServer {
                 msg_out.set_punch_hole(PunchHole {
                     socket_addr,
                     nat_type: ph.nat_type,
+                    // Only the controller's explicit request applies to ICE.
+                    // A WebSocket transport alone must not force TURN.
+                    force_relay: ph.force_relay,
                     relay_server,
                     controlled_context: Self::audit_context(path),
                     webrtc_sdp_offer,
