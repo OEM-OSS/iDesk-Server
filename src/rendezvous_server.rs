@@ -758,7 +758,7 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
-                        log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                        log::trace!("New peer registered: {:?} {:?}", peer_id_for_log(&rp.id), &addr);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -915,7 +915,7 @@ impl RendezvousServer {
                     if ip_changed && peer.pk != rk.pk {
                         log::warn!(
                             "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                            id,
+                            peer_id_for_log(&id),
                             ip,
                             rk.pk,
                             peer.info.ip,
@@ -926,7 +926,7 @@ impl RendezvousServer {
                     }
                 } else {
                     // Not the uuids themselves: they identify the machines.
-                    log::warn!("Peer {} uuid mismatch: registered by another machine", id);
+                    log::warn!("Peer {} uuid mismatch: registered by another machine", peer_id_for_log(&id));
                     drop(peer);
                     return UUID_MISMATCH;
                 }
@@ -1028,6 +1028,10 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RequestRelay(rf)) => {
+                    if rf.id.len() > MAX_PEER_ID_LEN {
+                        log::warn!("Drop RequestRelay from {}: peer ID too long ({} bytes)", peer_ip, rf.id.len());
+                        return false;
+                    }
                     // The length only: relay uuids are not logged.
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
@@ -1040,7 +1044,7 @@ impl RendezvousServer {
                         log::info!(
                             "Policy: refused relay from {} to {}: {}",
                             peer_ip,
-                            rf.id,
+                            peer_id_for_log(&rf.id),
                             reason
                         );
                         let mut msg_out = RendezvousMessage::new();
@@ -1076,7 +1080,7 @@ impl RendezvousServer {
                     rr.socket_addr = Default::default();
                     rr.webrtc_sdp_answer = Self::checked_answer(std::mem::take(&mut rr.webrtc_sdp_answer));
                     if !rr.webrtc_sdp_answer.is_empty() {
-                        log::info!("WebRTC answer with relay from {} to {}", rr.id(), addr_b);
+                        log::info!("WebRTC answer with relay from {} to {}", peer_id_for_log(rr.id()), addr_b);
                     }
                     let id = rr.id().to_owned();
                     rr.socket_addr_v6 = self.reply_v6(
@@ -1189,7 +1193,7 @@ impl RendezvousServer {
             (true, None)
         };
         if let Some(old) = ip_change {
-            log::info!("IP change of {} from {} to {}", id, old, socket_addr);
+            log::info!("IP change of {} from {} to {}", peer_id_for_log(&id), old, socket_addr);
         }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_register_peer_response(RegisterPeerResponse {
@@ -1213,7 +1217,7 @@ impl RendezvousServer {
         let socket_addr_v6 =
             self.reply_v6(addr_a, &phs.id, &phs.version, sender, &phs.socket_addr_v6);
         if !phs.webrtc_sdp_answer.is_empty() {
-            log::info!("WebRTC answer from {} to {}", phs.id, addr_a);
+            log::info!("WebRTC answer from {} to {}", peer_id_for_log(&phs.id), addr_a);
         }
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
@@ -1309,7 +1313,7 @@ impl RendezvousServer {
         if !punch::usable_v6(addr) || !punches.v6_back_allowed(addr, now) {
             return Bytes::new();
         }
-        log::debug!("IPv6 address of {} back to {}", id, addr_a);
+        log::debug!("IPv6 address of {} back to {}", peer_id_for_log(id), addr_a);
         AddrMangle::encode(addr).into()
     }
 
@@ -1361,7 +1365,7 @@ impl RendezvousServer {
         let mut ph = ph;
         let webrtc_offer = std::mem::take(&mut ph.webrtc_sdp_offer);
         if !key.is_empty() && ph.licence_key != key {
-            log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            log::warn!("Authentication failed from {} - invalid key", addr);
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -1378,7 +1382,7 @@ impl RendezvousServer {
             return Ok((msg_out, None));
         }
         if let Err(reason) = policy::check_initiator(&ph.token, peer_ip, &ph.id) {
-            log::info!("Policy: refused punch from {} to {}: {}", peer_ip, ph.id, reason);
+            log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&ph.id), reason);
             let refusal =
                 Self::punch_refusal(punch_hole_response::Failure::LICENSE_MISMATCH, reason);
             return Ok((refusal, None));
@@ -1399,7 +1403,7 @@ impl RendezvousServer {
         if let Some(peer) = target {
             let endpoint = peer.read().await.endpoint();
             if let Err(reason) = policy::check_target(&id) {
-                log::info!("Policy: refused punch from {} to {}: {}", peer_ip, id, reason);
+                log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&id), reason);
                 let refusal =
                     Self::punch_refusal(punch_hole_response::Failure::ID_NOT_EXIST, reason);
                 return Ok((refusal, None));
@@ -1494,7 +1498,7 @@ impl RendezvousServer {
                         .await
                         .open(try_into_v4(addr), &id, Instant::now())
                 {
-                    log::info!("WebRTC offer from {} to {}", addr, id);
+                    log::info!("WebRTC offer from {} to {}", addr, peer_id_for_log(&id));
                     webrtc_offer
                 } else {
                     String::new()
@@ -1578,7 +1582,7 @@ impl RendezvousServer {
         log::debug!(
             "Punch route {} -> {}: udp {}, ipv6 {}",
             addr,
-            id,
+            peer_id_for_log(id),
             udp_port > 0,
             v6.is_some()
         );
@@ -1889,7 +1893,7 @@ impl RendezvousServer {
         self.registration_locks.release(id, lock);
         match result {
             Ok(Some(online)) => {
-                log::info!("Released ID {} (online: {})", id, online);
+                log::info!("Released ID {} (online: {})", peer_id_for_log(id), online);
                 if online {
                     format!("OK {id} online\n")
                 } else {
@@ -1898,7 +1902,7 @@ impl RendezvousServer {
             }
             Ok(None) => format!("NOT_FOUND {id}\n"),
             Err(err) => {
-                log::error!("Failed to release ID {}: {}", id, err);
+                log::error!("Failed to release ID {}: {}", peer_id_for_log(id), err);
                 format!("ERROR {}\n", err.to_string().replace('\n', " "))
             }
         }
@@ -2292,7 +2296,7 @@ impl RendezvousServer {
                         if let Some(id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(&id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
-                                    log::debug!("Registered stream id={} connection={} ws={}", id, connection.id, ws);
+                                    log::debug!("Registered stream id={} connection={} ws={}", peer_id_for_log(&id), connection.id, ws);
                                     bound = Some(id);
                                 }
                             }

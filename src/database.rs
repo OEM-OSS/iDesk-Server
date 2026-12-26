@@ -22,8 +22,20 @@ impl deadpool::managed::Manager for DbPool {
     type Type = SqliteConnection;
     type Error = SqlxError;
     async fn create(&self) -> Result<SqliteConnection, SqlxError> {
-        let opt = SqliteConnectOptions::from_str(&self.url)?
+        let mut opt = SqliteConnectOptions::from_str(&self.url)?
             .log_statements(log::LevelFilter::Debug);
+        // Let SQLite create the decoded file. Respect explicit open modes,
+        // including mode=rw (the database must already exist).
+        let explicit_mode = self.url.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| {
+                let key = pair.split('=').next().unwrap_or_default();
+                // Leave encoded option names to SQLx rather than overriding them.
+                matches!(key, "mode" | "immutable") || key.contains('%')
+            })
+        });
+        if !explicit_mode {
+            opt = opt.create_if_missing(true);
+        }
         SqliteConnection::connect_with(&opt).await
     }
     async fn recycle(
@@ -52,9 +64,6 @@ pub struct Peer {
 
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {
-        if !std::path::Path::new(url).exists() {
-            std::fs::File::create(url).ok();
-        }
         let n: usize = crate::common::get_arg_or("MAX_DATABASE_CONNECTIONS", "1".to_owned())
             .parse()
             .unwrap_or(1);
@@ -161,6 +170,33 @@ mod upgrade_tests {
     use super::*;
     use deadpool::managed::Manager;
     use hbb_common::tokio;
+
+    #[hbb_common::tokio::test]
+    async fn first_start_uses_the_decoded_sqlite_path_and_preserves_existing_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("peer data.sqlite");
+        let uri = format!("sqlite://{}?cache=private", file.to_str().unwrap().replace(' ', "%20"));
+        let db = Database::new(&uri).await.unwrap();
+        let guid = db.insert_peer("123456789", b"uuid", &[1; 32], "{}").await.unwrap();
+        assert!(file.is_file());
+        drop(db);
+        let reopened = Database::new(file.to_str().unwrap()).await.unwrap();
+        assert_eq!(reopened.get_peer("123456789").await.unwrap().unwrap().guid, guid);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn sqlite_create_respects_explicit_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("peers.sqlite");
+        let uri = format!("sqlite://{}", file.display());
+        for query in ["mode=ro", "cache=private&mode=rw", "mode=invalid"] {
+            assert!(Database::new(&format!("{uri}?{query}")).await.is_err());
+            assert!(!file.exists());
+        }
+        Database::new(&uri).await.unwrap();
+        assert!(file.is_file());
+        Database::new(&format!("{uri}?mode=rw")).await.unwrap();
+    }
 
     /// A database written by CortenDesk Server 1.3.0 (sqlx 0.6) opens, reads,
     /// updates and deletes with sqlx 0.8 (issue #14). The fixture holds two
