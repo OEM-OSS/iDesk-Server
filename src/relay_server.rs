@@ -8,6 +8,7 @@
 
 use crate::relay_node::{
     config::{Config, Settings},
+    metrics::{Counters, COUNTERS},
     Node,
 };
 use async_speed_limit::Limiter;
@@ -63,18 +64,23 @@ const MAX_WAITING: usize = 4096;
 const MAX_WAITING_PER_IP: usize = 128;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
-struct Waiters {
+struct Waiters<'a> {
+    counters: &'a Counters,
     by_uuid: HashMap<String, Waiting>,
     by_ip: HashMap<IpAddr, usize>,
     generation: usize,
 }
 
-impl Waiters {
+impl<'a> Waiters<'a> {
+    fn new(counters: &'a Counters) -> Self {
+        Self { counters, by_uuid: HashMap::new(), by_ip: HashMap::new(), generation: 0 }
+    }
+
     fn discard_previous_generation(&mut self, generation: usize) {
         if self.generation != generation {
             self.by_uuid.clear();
             self.by_ip.clear();
+            self.counters.set_waiting(0);
             self.generation = generation;
         }
     }
@@ -89,6 +95,7 @@ impl Waiters {
         }
         *self.by_ip.entry(ip).or_default() += 1;
         self.by_uuid.insert(uuid, waiting);
+        self.counters.set_waiting(self.by_uuid.len());
         true
     }
 
@@ -104,6 +111,7 @@ impl Waiters {
 
     fn take(&mut self, uuid: &str, now: Instant) -> Option<Waiting> {
         let waiting = self.by_uuid.remove(uuid)?;
+        self.counters.set_waiting(self.by_uuid.len());
         Self::release(&mut self.by_ip, &waiting);
         (now.duration_since(waiting.since) < PAIR_TIMEOUT).then_some(waiting)
     }
@@ -118,11 +126,12 @@ impl Waiters {
             }
             keep
         });
+        self.counters.set_waiting(self.by_uuid.len());
     }
 }
 
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<Waiters> = Default::default();
+    static ref PEERS: Mutex<Waiters<'static>> = Mutex::new(Waiters::new(&COUNTERS));
     static ref HANDSHAKES: Arc<Semaphore> = Arc::new(Semaphore::new(MAX_HANDSHAKES));
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
@@ -207,9 +216,12 @@ impl RelayControl {
         self.accept_new_pairs.store(config.enabled, Ordering::SeqCst);
     }
 
-    pub(crate) fn accepts(&self, generation: usize) -> bool {
+    pub(crate) fn accepting_new_pairs(&self) -> bool {
         self.accept_new_pairs.load(Ordering::SeqCst)
-            && self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    pub(crate) fn accepts(&self, generation: usize) -> bool {
+        self.accepting_new_pairs() && self.generation.load(Ordering::SeqCst) == generation
     }
 }
 
@@ -751,6 +763,7 @@ async fn make_pair_(
     if listed(&BLOCKLIST, &ips).await || !control.accepts(generation) {
         return;
     }
+    let _active_pair = COUNTERS.paired();
     let rates = control.rates.read().unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(SessionRates::legacy);
     log::info!("Relay request from {} got paired", addr);
@@ -827,7 +840,7 @@ async fn relay(
                     total_s += nb;
                     *carried += bytes.len();
                     if !bytes.is_empty() {
-                        send_timed(stream, bytes.into()).await?;
+                        send_timed(stream, bytes.into(), &COUNTERS).await?;
                     }
                 } else {
                     break;
@@ -847,7 +860,7 @@ async fn relay(
                     total_s += nb;
                     *carried += bytes.len();
                     if !bytes.is_empty() {
-                        send_timed(&mut **peer, bytes.into()).await?;
+                        send_timed(&mut **peer, bytes.into(), &COUNTERS).await?;
                     }
                 } else {
                     break;
@@ -895,11 +908,20 @@ async fn relay(
     Ok(())
 }
 
-async fn send_timed<S: StreamTrait + ?Sized>(stream: &mut S, bytes: Bytes) -> ResultType<()> {
+async fn send_timed<S: StreamTrait + ?Sized>(
+    stream: &mut S,
+    bytes: Bytes,
+    counters: &Counters,
+) -> ResultType<()> {
+    let len = bytes.len();
     match timeout(RELAY_WRITE_TIMEOUT_MS, stream.send_raw(bytes)).await {
-        Ok(res) => res,
+        Ok(res) => res?,
         Err(_) => bail!("write timed out"),
     }
+    // The existing session audit counts attempted bytes. Runtime bandwidth
+    // counts only payloads successfully written to the opposite stream.
+    counters.forwarded(len);
+    Ok(())
 }
 
 fn get_server_sk(key: &str) -> ResultType<String> {
@@ -1123,6 +1145,23 @@ mod tests {
         fn paired(&mut self) {}
     }
 
+    #[tokio::test]
+    async fn successful_payloads_count_once_and_failed_writes_do_not_count() {
+        let counters = Counters::new();
+        let mut a = TestStream { data: None, stalled: false };
+        let mut b = TestStream { data: None, stalled: false };
+        send_timed(&mut a, Bytes::from_static(b"abc"), &counters).await.unwrap();
+        send_timed(&mut b, Bytes::from_static(b"de"), &counters).await.unwrap();
+        assert_eq!(counters.forwarded_bytes(), 5);
+        b.stalled = true;
+        assert!(send_timed(&mut b, Bytes::from_static(b"f"), &counters).await.is_err());
+        let (io, reader) = tokio::io::duplex(64);
+        drop(reader);
+        let mut closed = FramedStream::from(io, "127.0.0.1:21117".parse().unwrap());
+        assert!(send_timed(&mut closed, Bytes::from_static(b"g"), &counters).await.is_err());
+        assert_eq!(counters.forwarded_bytes(), 5);
+    }
+
     async fn stalled_write_ends_relay(towards_peer: bool) {
         let x = || Some(BytesMut::from(&b"x"[..]));
         let mut stream = TestStream {
@@ -1175,54 +1214,68 @@ mod tests {
         assert!(check_cmd("tb", &control).await.contains("Mb/s"));
         assert!(!control.accepts(0));
         control.accept_new_pairs.store(true, Ordering::SeqCst);
-        let mut peers = Waiters::default();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
         assert!(peers.insert("before".into(), waiting(Instant::now(), "192.0.2.1:1")));
+        assert_eq!(counters.waiting_pairs(), 1);
         control.pause();
+        assert!(!control.accepting_new_pairs());
         control.accept_new_pairs.store(true, Ordering::SeqCst);
         assert!(!control.accepts(0));
         assert!(control.accepts(1));
         peers.discard_previous_generation(control.generation.load(Ordering::SeqCst));
         assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
+        assert_eq!(counters.waiting_pairs(), 0);
     }
 
     #[test]
     fn expiry_leaves_a_newer_waiter_alone() {
         let old = Instant::now();
         let newer = old + Duration::from_secs(2);
-        let mut peers = Waiters::default();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
         assert!(peers.insert("uuid".into(), waiting(old, "192.0.2.1:1")));
         assert!(peers.take("uuid", newer).is_some());
+        assert_eq!(counters.waiting_pairs(), 0);
         assert!(peers.insert("uuid".into(), waiting(newer, "192.0.2.2:1")));
         peers.expire(old + PAIR_TIMEOUT);
         assert!(peers.by_uuid.contains_key("uuid"));
+        assert_eq!(counters.waiting_pairs(), 1);
         peers.expire(newer + PAIR_TIMEOUT);
+        assert_eq!(counters.waiting_pairs(), 0);
         assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
     }
 
     #[test]
     fn mapped_and_plain_waiters_share_quota_but_matches_still_work() {
         let now = Instant::now();
-        let mut peers = Waiters::default();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
         for n in 0..MAX_WAITING_PER_IP {
             assert!(peers.insert(n.to_string(), waiting(now, "192.0.2.1:1")));
         }
         assert!(!peers.insert("extra".into(), waiting(now, "[::ffff:192.0.2.1]:2")));
+        assert_eq!(counters.waiting_pairs(), MAX_WAITING_PER_IP);
         assert!(peers.insert("independent".into(), waiting(now, "[2001:db8::2]:1")));
         assert!(peers.take("0", now).is_some());
         assert!(peers.insert("extra".into(), waiting(now, "[::ffff:192.0.2.1]:2")));
         assert!(peers.take("extra", now + PAIR_TIMEOUT).is_none());
+        assert_eq!(counters.waiting_pairs(), MAX_WAITING_PER_IP);
     }
 
     #[test]
     fn waiting_limit_also_applies_across_addresses() {
         let now = Instant::now();
-        let mut peers = Waiters::default();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
         for n in 0..MAX_WAITING {
             let addr = format!("[2001:db8::{n:x}]:1");
             assert!(peers.insert(n.to_string(), waiting(now, &addr)));
         }
         assert!(!peers.insert("extra".into(), waiting(now, "192.0.2.1:1")));
+        assert_eq!(counters.waiting_pairs(), MAX_WAITING);
         peers.expire(now + PAIR_TIMEOUT);
+        assert_eq!(counters.waiting_pairs(), 0);
         assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
     }
 

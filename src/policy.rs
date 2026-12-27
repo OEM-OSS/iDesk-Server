@@ -20,6 +20,7 @@ use crate::common::report::{self, Outcome};
 use crate::relay_pool::{PoolConfig, RelayPool};
 use hbb_common::{log, tokio};
 use once_cell::sync::OnceCell;
+use reqwest::header;
 use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
@@ -56,7 +57,7 @@ const DENY_WAITING: &str = "Device policy is unavailable. Please try again short
 
 /// What the console sends. Mode "approved" means only approved devices may
 /// use signalling. Only an explicit "open" enables open access.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
     pub mode: String,
@@ -79,6 +80,9 @@ pub struct Snapshot {
     // Validate routing separately: a bad pool must not block an access revocation.
     #[serde(default, deserialize_with = "read_pool", skip_serializing)]
     relay_pool: Option<serde_json::Value>,
+    // Parse independently of the access rules. Never persist this field.
+    #[serde(default, deserialize_with = "read_pool", skip_serializing)]
+    relay_runtime: Option<serde_json::Value>,
 }
 
 // Only an absent field denotes a legacy console. An explicit null is invalid.
@@ -102,6 +106,26 @@ impl Snapshot {
         let Some(value) = self.relay_pool.take() else { return Ok(()) };
         let config: PoolConfig = serde_json::from_value(value).map_err(|_| "malformed relay pool")?;
         relays.install(&config)
+    }
+
+    fn apply_live_routing(&mut self, relays: &RelayPool) -> Result<(), String> {
+        let runtime = self.relay_runtime.take();
+        let has_pool = self.relay_pool.is_some();
+        let routing = self.apply_pool(relays);
+        if routing.is_ok() && has_pool {
+            if let Some(runtime) = runtime {
+                match relays.install_runtime(runtime) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        relays.clear_runtime();
+                        return Err(format!("ignoring relay runtime: {err}"));
+                    }
+                }
+            }
+        }
+        // Missing runtime (including a console downgrade) means equal weights.
+        relays.clear_runtime();
+        routing
     }
 
     // A legacy or rejected update must not erase an earlier managed pool
@@ -152,7 +176,9 @@ struct State {
     secret: String,
     snapshot: Option<Arc<Snapshot>>,
     fail_closed: bool,
-    etag: String,
+    // None until the live static policy has a valid encoding for the disk
+    // retry queue. Some("") also covers a console without ETag support.
+    etag: Option<String>,
     pulled_at: Option<Instant>,
 }
 
@@ -500,7 +526,7 @@ pub fn describe() -> String {
     }
 }
 
-fn install(snap: Snapshot, etag: String, pulled: bool) {
+fn install(snap: Snapshot, etag: Option<String>, pulled: bool) {
     let summary = format!(
         "mode={} allow={} incoming_only={}",
         if snap.strict() { "approved" } else { "open" },
@@ -546,6 +572,7 @@ fn load_cache(path: &Path, fail_closed: bool, relays: &RelayPool) -> Option<Snap
         .read_to_end(&mut body)
         .ok()?;
     let mut snap = Snapshot::parse(&body).ok()?;
+    snap.relay_runtime = None;
     if let Err(err) = snap.apply_pool(relays) {
         log::warn!("Policy: ignoring the cached relay pool: {err}");
     }
@@ -572,7 +599,7 @@ pub(crate) fn start(relays: RelayPool) {
     match load_cache(Path::new(SNAPSHOT_FILE), fail_closed, &relays) {
         Some(snap) => {
             log::info!("Policy: using the cached snapshot until the console answers");
-            install(snap, String::new(), false);
+            install(snap, None, false);
         }
         None if fail_closed => log::warn!(
             "Policy: no usable approved-only cache. Blocking new sessions until the console answers"
@@ -582,6 +609,9 @@ pub(crate) fn start(relays: RelayPool) {
         ),
     }
     log::info!("Console link: policy every {interval}s");
+    if interval >= crate::relay_pool::MAX_RUNTIME_SECONDS {
+        log::warn!("Policy interval may outlast relay weights. Expired weights fall back to equal rotation.");
+    }
     tokio::spawn(run(url, secret, Duration::from_secs(interval), relays));
 }
 
@@ -658,6 +688,26 @@ async fn run(url: String, secret: String, every: Duration, relays: RelayPool) {
     }
 }
 
+fn conditional_etag<'a>(etag: &'a str, relays: &RelayPool) -> Option<&'a str> {
+    (!etag.is_empty() && relays.runtime_valid()).then_some(etag)
+}
+
+fn renew_on_304(
+    relays: &RelayPool,
+    sent: Option<&str>,
+    received: Option<&header::HeaderValue>,
+) -> Result<(), String> {
+    // The TTL can elapse while this GET is in flight. Never revive a stale
+    // overlay, even if the server still has the matching entity tag.
+    if let Some(tag) = sent {
+        if received.map_or(true, |v| v.as_bytes() == tag.as_bytes()) && relays.renew_runtime() {
+            return Ok(());
+        }
+    }
+    relays.clear_runtime();
+    Err("unexpected or stale policy 304, requesting a full policy".to_owned())
+}
+
 async fn pull(
     client: &reqwest::Client,
     url: &str,
@@ -666,33 +716,39 @@ async fn pull(
     relays: &RelayPool,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
-    let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
+    let etag = STATE.read().ok().and_then(|s| s.etag.clone());
+    let conditional = etag.as_deref().and_then(|tag| conditional_etag(tag, relays));
     let mut req = client
         .get(format!("{url}/api/server/policy"))
         // Diagnostic hint only. Older consoles ignore this header.
         .header("X-IDesk-Policy-Interval", every.as_secs().to_string())
         .header("X-IDesk-Relay-Capability", "1")
+        .header("X-IDesk-Relay-Runtime", "1")
         .bearer_auth(secret);
-    if let Some((version, bitmap)) = relays.status() {
+    if let Some((version, bitmap, degraded)) = relays.probe_report() {
         req = req.header("X-IDesk-Relay-Applied-Version", version.to_string());
         if !bitmap.is_empty() {
             req = req
                 .header("X-IDesk-Relay-Probe-Version", version.to_string())
                 .header("X-IDesk-Relay-Probe-Result", bitmap);
+            if degraded {
+                req = req.header("X-IDesk-Relay-Probe-Degraded", "1");
+            }
         }
     }
-    if !etag.is_empty() {
-        req = req.header("If-None-Match", etag);
+    if let Some(tag) = conditional {
+        req = req.header(header::IF_NONE_MATCH, tag);
     }
     let mut res = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = res.status();
     if status == reqwest::StatusCode::NOT_MODIFIED {
+        renew_on_304(relays, conditional, res.headers().get(header::ETAG))?;
         if let Ok(mut state) = STATE.write() {
             state.pulled_at = Some(Instant::now());
         }
         return Ok(());
     }
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(format!("HTTP {status}"));
     }
     let etag = res
@@ -710,26 +766,27 @@ async fn pull(
         body.extend_from_slice(&chunk);
     }
     let mut snap = Snapshot::parse(&body)?;
-    let legacy = snap.relay_pool.is_none();
-    let routing = snap.apply_pool(relays);
-    let cached = if routing.is_err() || (legacy && relays.managed()) {
-        snap.with_current_pool(relays.config())
-    } else {
-        Ok(body)
-    };
+    let previous_version = relays.version();
+    let routing = snap.apply_live_routing(relays);
+    // Compare the sets/maps by value, not their randomized serialization.
+    // A weights-only update must also preserve a previous failed write.
+    let unchanged = previous_version == relays.version()
+        && STATE.read().is_ok_and(|s| s.etag.is_some() && s.snapshot.as_deref() == Some(&snap));
+    let cached = if unchanged { Ok(None) } else { snap.with_current_pool(relays.config()).map(Some) };
     // Never acknowledge a rejected version with If-None-Match. The next
     // response may fix routing without changing the access rules.
-    let accepted = routing.is_ok() && cached.is_ok();
-    install(snap, if accepted { etag } else { String::new() }, true);
+    let accepted = cached.is_ok().then(|| if routing.is_ok() { etag } else { String::new() });
+    install(snap, accepted, true);
     // An older pending write would undo the access change after a restart.
     match cached {
-        Ok(body) => *pending = Some(body),
+        Ok(Some(body)) => *pending = Some(body),
+        Ok(None) => {}
         Err(err) => {
             *pending = None;
             return Err(err);
         }
     }
-    routing.map_err(|err| format!("access updated, keeping the previous relay pool: {err}"))
+    routing.map_err(|err| format!("access updated, relay policy error: {err}"))
 }
 
 #[derive(Serialize)]
@@ -760,6 +817,66 @@ async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_policy() -> Snapshot {
+        Snapshot::parse(br#"{
+            "mode":"approved","allow":["desk"],
+            "relay_pool":{"schema":1,"version":7,"nodes":[]},
+            "relay_runtime":{
+                "schema":1,"pool_version":7,"ttl_seconds":30,"web_blocked":false,"nodes":[]
+            }
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn only_an_existing_matching_runtime_can_be_renewed() {
+        let relays = RelayPool::default();
+        let tag = "\"v7\"";
+        assert!(conditional_etag(tag, &relays).is_none());
+        assert!(renew_on_304(&relays, None, None).is_err());
+        live_policy().apply_live_routing(&relays).unwrap();
+        assert_eq!(conditional_etag(tag, &relays), Some(tag));
+        assert_eq!(conditional_etag("", &relays), None);
+        let same = header::HeaderValue::from_static("\"v7\"");
+        renew_on_304(&relays, Some(tag), Some(&same)).unwrap();
+        let other = header::HeaderValue::from_static("\"v8\"");
+        assert!(renew_on_304(&relays, Some(tag), Some(&other)).is_err());
+        assert!(conditional_etag(tag, &relays).is_none());
+        live_policy().apply_live_routing(&relays).unwrap();
+        let sent = conditional_etag(tag, &relays);
+        relays.clear_runtime();
+        assert!(renew_on_304(&relays, sent, Some(&same)).is_err());
+        assert!(!relays.runtime_valid());
+    }
+
+    #[test]
+    fn runtime_is_transient_and_a_bad_overlay_does_not_block_revocation() {
+        let relays = RelayPool::default();
+        let mut snap = live_policy();
+        snap.apply_live_routing(&relays).unwrap();
+        let body = snap.with_current_pool(relays.config()).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(disk.get("relay_runtime").is_none());
+        assert_eq!(disk["relay_pool"]["version"], 7);
+        let mut changed = live_policy();
+        changed.relay_runtime.as_mut().unwrap()["web_blocked"] = true.into();
+        changed.apply_live_routing(&relays).unwrap();
+        assert_eq!(snap, changed, "runtime-only changes leave the cache unchanged");
+        let mut revoke = live_policy();
+        revoke.allow.clear();
+        revoke.relay_runtime.as_mut().unwrap()["pool_version"] = 6.into();
+        assert!(revoke.apply_live_routing(&relays).is_err());
+        assert!(!revoke.approved("desk"));
+        assert_eq!(relays.version(), Some(7));
+        assert!(!relays.runtime_valid());
+        let bytes = revoke.with_current_pool(relays.config()).unwrap();
+        assert!(!Snapshot::parse(&bytes).unwrap().approved("desk"));
+        live_policy().apply_live_routing(&relays).unwrap();
+        let mut legacy = Snapshot::parse(br#"{"mode":"open"}"#).unwrap();
+        legacy.apply_live_routing(&relays).unwrap();
+        assert!(!relays.runtime_valid());
+        assert_eq!(relays.version(), Some(7));
+    }
 
     #[test]
     fn only_a_valid_approved_cache_can_unlock_strict_startup() {

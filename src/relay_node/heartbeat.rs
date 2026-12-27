@@ -1,0 +1,138 @@
+//! The poller grants one process-local lease per negotiated registration.
+//! Notify wakes a sleeper; the state under Node::current is authoritative.
+use super::{metrics, sync::retry_after, Node};
+use hbb_common::{log, tokio};
+use reqwest::{header, Client, StatusCode};
+use serde_derive::Serialize;
+use std::{sync::Arc, time::Duration};
+
+const INTERVAL: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+pub(super) struct Binding {
+    generation: u64,
+    active: bool,
+    rebind: bool,
+}
+
+impl Binding {
+    pub(super) fn grant(&mut self) {
+        self.generation += 1;
+        self.active = true;
+        self.rebind = false;
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.active = false;
+        self.rebind = false;
+    }
+
+    pub(super) fn rebind_requested(&self) -> bool {
+        self.rebind
+    }
+
+    fn lease(&self) -> Option<u64> {
+        self.active.then_some(self.generation)
+    }
+}
+
+#[derive(Serialize)]
+struct Heartbeat<'a> {
+    schema: u8,
+    boot_id: &'a str,
+    seq: u64,
+    uptime_ms: u64,
+    applied_version: u64,
+    accepting_new_pairs: bool,
+    #[serde(flatten)]
+    sample: metrics::Sample,
+}
+
+impl Node {
+    pub(super) fn heartbeat_context(&self) -> Option<(u64, u64, String)> {
+        let state = self.state();
+        let lease = state.binding.lease()?;
+        let saved = state.saved.as_ref().filter(|s| !s.revoked)?;
+        Some((lease, saved.config.config_version, saved.key_fingerprint.clone()))
+    }
+
+    // A late response cannot revoke a newer registration. Do not acknowledge
+    // configuration from this path, even when the metric was accepted.
+    pub(super) fn heartbeat_response(
+        &self, lease: u64, status: StatusCode, retry: Option<&str>,
+    ) -> Duration {
+        let mut state = self.state();
+        if state.binding.lease() != Some(lease) {
+            return INTERVAL;
+        }
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                self.deny_locked(&mut state);
+                self.register_again.notify_one();
+            }
+            StatusCode::CONFLICT => {
+                state.binding.active = false;
+                state.binding.rebind = true;
+                self.register_again.notify_one();
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                return INTERVAL.max(Duration::from_secs(retry_after(retry.unwrap_or_default())));
+            }
+            _ => {}
+        }
+        INTERVAL
+    }
+}
+
+pub(super) async fn run(node: Arc<Node>, client: Client) {
+    let url = format!("{}/api/relay-node/heartbeat", node.settings.url);
+    let mut sampler = metrics::Sampler::new();
+    let mut seq = 0;
+    let mut failing = false;
+    loop {
+        let Some((lease, applied_version, fingerprint)) = node.heartbeat_context() else {
+            node.heartbeat_ready.notified().await;
+            continue;
+        };
+        let start = tokio::time::Instant::now();
+        seq += 1;
+        let body = Heartbeat {
+            schema: 1,
+            boot_id: &node.boot_id,
+            seq,
+            uptime_ms: node.started.elapsed().as_millis() as u64,
+            applied_version,
+            accepting_new_pairs: node.control.accepting_new_pairs(),
+            sample: sampler.sample(),
+        };
+        let result = client.post(url.as_str())
+            .bearer_auth(&node.settings.token)
+            .header("X-IDesk-Instance", node.instance.as_str())
+            .header("X-IDesk-Key-Fingerprint", fingerprint)
+            .timeout(TIMEOUT)
+            .json(&body)
+            .send().await;
+        let (next, ok) = match result {
+            Ok(response) => {
+                let retry = response.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok());
+                let status = response.status();
+                let interval = node.heartbeat_response(lease, status, retry);
+                // Retry-After is relative to receiving the response.
+                let base = if status == StatusCode::TOO_MANY_REQUESTS {
+                    tokio::time::Instant::now()
+                } else {
+                    start
+                };
+                (base + interval, matches!(status, StatusCode::OK | StatusCode::NO_CONTENT))
+            }
+            Err(_) => (start + INTERVAL, false),
+        };
+        if !ok && !failing {
+            log::warn!("Relay node: heartbeat not accepted, dropping sample");
+        }
+        failing = !ok;
+        let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
+        tokio::time::sleep_until(next + Duration::from_millis(jitter)).await;
+    }
+}

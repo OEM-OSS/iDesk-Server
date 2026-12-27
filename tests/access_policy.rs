@@ -645,7 +645,13 @@ async fn failed_cache_writes_retry_the_latest_policy_even_after_304_and_outage()
     std::fs::create_dir(&path).unwrap();
     console.lock().unwrap().fail = false;
     wait_policy(PORT_RETRY, "mode=open").await;
-    set_policy(&console, serde_json::json!({"mode": "approved", "allow": ["current"]}));
+    set_policy(&console, serde_json::json!({
+        "mode": "approved", "allow": ["current"],
+        "relay_pool": {"schema": 1, "version": 7, "nodes": []},
+        "relay_runtime": {
+            "schema": 1, "pool_version": 7, "ttl_seconds": 30, "web_blocked": false, "nodes": []
+        }
+    }));
     wait_policy(PORT_RETRY, "mode=approved allow=1").await;
     let before = console.lock().unwrap().not_modified;
     for _ in 0..100 {
@@ -659,7 +665,12 @@ async fn failed_cache_writes_retry_the_latest_policy_even_after_304_and_outage()
     std::fs::remove_dir(&path).unwrap();
     for _ in 0..100 {
         if let Ok(data) = std::fs::read_to_string(&path) {
-            assert_eq!(data, console.lock().unwrap().body);
+            let saved: serde_json::Value = serde_json::from_str(&data).unwrap();
+            assert_eq!(saved["mode"], "approved");
+            assert_eq!(saved["allow"], serde_json::json!(["current"]));
+            assert_eq!(saved["relay_pool"]["version"], 7);
+            assert_eq!(saved["relay_pool"]["nodes"], serde_json::json!([]));
+            assert!(saved.get("relay_runtime").is_none());
             return;
         }
         sleep(Duration::from_millis(100)).await;
@@ -813,12 +824,16 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
     assert_forwarded(&mut conn, &target).await;
 }
 
-/// The last good policy survives a console outage and a restart; unchanged
-/// policy is not downloaded again.
+/// The last good policy survives a console outage and a restart. A valid
+/// runtime permits an unchanged policy to be renewed by 304.
 #[tokio::test]
 async fn console_outage_keeps_the_last_policy() {
     let (url, console) = start_console(serde_json::json!({
-        "mode": "approved", "allow": ["out-target"], "incoming_only": [], "tokens": {}
+        "mode": "approved", "allow": ["out-target"], "incoming_only": [], "tokens": {},
+        "relay_pool": {"schema": 1, "version": 1, "nodes": []},
+        "relay_runtime": {
+            "schema": 1, "pool_version": 1, "ttl_seconds": 30, "web_blocked": false, "nodes": []
+        }
     }));
     let dir = tempfile::tempdir().unwrap();
     let (hbbs, key) = spawn_hbbs_env(
@@ -869,10 +884,19 @@ async fn managed_empty_pool_survives_bad_and_legacy_updates_and_an_offline_resta
 
     set_policy(&console, serde_json::json!({
         "mode": "approved", "allow": ["desk"],
-        "relay_pool": {"schema": 1, "version": 17, "nodes": []}
+        "relay_pool": {"schema": 1, "version": 17, "nodes": []},
+        "relay_runtime": {
+            "schema": 1, "pool_version": 17, "ttl_seconds": 1, "web_blocked": false, "nodes": []
+        }
     }));
     wait_policy(PORT_POOL, "mode=approved allow=1").await;
     assert!(admin(PORT_POOL, "rs").await.trim().is_empty());
+    // The one-second poll sleeps after installing the one-second runtime.
+    // Even an unchanged ETag must not renew an expired decision.
+    let next = console.lock().unwrap().pulls.len();
+    let (_, expired) = wait_pull(&console, next).await;
+    assert_eq!(expired["x-idesk-relay-applied-version"], "17");
+    assert!(!expired.contains_key("if-none-match"));
 
     // A broken pool must neither restore old.example.org nor block revocation.
     set_policy(&console, serde_json::json!({"mode": "approved", "relay_pool": null}));
@@ -890,7 +914,7 @@ async fn managed_empty_pool_survives_bad_and_legacy_updates_and_an_offline_resta
     wait_policy(PORT_POOL, "mode=open allow=0 incoming_only=1").await;
     let next = console.lock().unwrap().pulls.len();
     let (_, legacy_ack) = wait_pull(&console, next).await;
-    assert!(legacy_ack.contains_key("if-none-match"));
+    assert!(!legacy_ack.contains_key("if-none-match"), "legacy response has no runtime");
     assert_eq!(legacy_ack["x-idesk-relay-applied-version"], "17");
     let retained = cache();
     assert_eq!(retained["relay_pool"]["version"], 17);
@@ -909,6 +933,7 @@ async fn probes_wake_a_slow_policy_poll_and_report_the_full_ordered_bitmap() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let web = "8e29806d-5c03-4656-b8bd-20752d3ca214";
+    let tcp = "7f68babe-bc20-4c06-b14a-adc658854355";
     let (url, console) = start_console(serde_json::json!({
         "mode": "open",
         "relay_pool": {
@@ -920,11 +945,18 @@ async fn probes_wake_a_slow_policy_poll_and_report_the_full_ordered_bitmap() {
                     "probe_host": "127.0.0.2", "probe_port": port
                 },
                 {
-                    "uid": "7f68babe-bc20-4c06-b14a-adc658854355", "group": "default",
+                    "uid": tcp, "group": "default",
                     "host": "tcp.example.org", "port": 32117,
                     "native_enabled": true, "native_ws_enabled": false,
                     "probe_host": "127.0.0.1", "probe_port": port
                 }
+            ]
+        },
+        "relay_runtime": {
+            "schema": 1, "pool_version": 13, "ttl_seconds": 30, "web_blocked": false,
+            "nodes": [
+                {"uid": web, "load_band": "normal", "weight": 100},
+                {"uid": tcp, "load_band": "high", "weight": 10}
             ]
         }
     }));
@@ -936,6 +968,8 @@ async fn probes_wake_a_slow_policy_poll_and_report_the_full_ordered_bitmap() {
     ]);
     let (_, initial) = wait_pull(&console, 0).await;
     assert_eq!(initial["x-idesk-relay-capability"], "1");
+    assert_eq!(initial["x-idesk-relay-runtime"], "1");
+    assert!(!initial.contains_key("if-none-match"));
     assert_eq!(initial["x-idesk-policy-interval"], "300");
     assert!(!initial.contains_key("x-idesk-relay-applied-version"));
 
@@ -960,6 +994,7 @@ async fn probes_wake_a_slow_policy_poll_and_report_the_full_ordered_bitmap() {
     // Timestamps are sampled on receipt, allowing some loopback scheduling jitter.
     assert!(ack_at.duration_since(changed_at) >= Duration::from_millis(2800));
     assert_eq!(empty["x-idesk-relay-applied-version"], "14");
+    assert!(!empty.contains_key("if-none-match"), "v13 runtime cannot renew v14");
     assert!(!empty.contains_key("x-idesk-relay-probe-version"));
     assert!(!empty.contains_key("x-idesk-relay-probe-result"));
 }

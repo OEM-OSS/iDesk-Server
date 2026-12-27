@@ -8,6 +8,14 @@ General Public License. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 iDesk Server is based on [CortenDesk Server 1.5.1](https://github.com/marcpope/cortendesk-server/tree/v1.5.1)
 (`a0b469e`). The following changes retain that package version.
 
+### Managed relay health and scheduling (2026-12-28)
+
+- Added process-bound heartbeat negotiation and reporting of active pairs,
+  waiters, successful forwarding throughput and optional Linux process metrics.
+- Added expiring routing weights, browser-only entry blocking and bounded
+  protection against correlated probe failures. Runtime data stays out of
+  the access policy cache. Client signalling and session accounting are unchanged.
+
 ### Server identity and upgrades (2026-12-22)
 
 - Isolated the Windows peer database from the client configuration and

@@ -6,7 +6,7 @@ use hbb_common::{
     futures::{stream, StreamExt},
     tokio::{
         self,
-        net::TcpStream,
+        net::{lookup_host, TcpStream},
         sync::Notify,
         time::{sleep_until, timeout, Duration, Instant},
     },
@@ -14,6 +14,7 @@ use hbb_common::{
 use serde_derive::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    io::ErrorKind,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -21,7 +22,9 @@ use uuid::Uuid;
 
 const MAX_NODES: usize = 1024;
 const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+const PROBE_GRACE: Duration = Duration::from_secs(12);
 const MAX_CONCURRENT_PROBES: usize = 128;
+pub(crate) const MAX_RUNTIME_SECONDS: u64 = 30;
 pub(crate) const NO_RELAY: &str = "No relay server is available. Please try again later.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -44,6 +47,71 @@ struct Node {
     probe_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe_port: Option<u16>,
+}
+
+// Deliberately not serializable: only PoolConfig belongs in the offline snapshot.
+#[derive(Deserialize)]
+struct RuntimePolicy {
+    schema: u32,
+    pool_version: u64,
+    ttl_seconds: u64,
+    web_blocked: bool,
+    nodes: Vec<RuntimeNode>,
+}
+
+#[derive(Deserialize)]
+struct RuntimeNode {
+    uid: String,
+    #[serde(rename = "load_band")]
+    _band: LoadBand,
+    weight: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LoadBand {
+    Normal,
+    High,
+    Saturated,
+    Unknown,
+    Unconfigured,
+}
+
+struct Runtime {
+    pool_version: u64,
+    ttl: Duration,
+    expires: Instant,
+    web_blocked: bool,
+    // The common equal-weight case keeps the O(1) healthy round-robin path.
+    weights: Option<Vec<u8>>,
+}
+
+impl Runtime {
+    fn new(policy: RuntimePolicy, pool: &PoolConfig) -> Result<Self, String> {
+        if policy.schema != 1 || policy.pool_version != pool.version
+            || !(1..=MAX_RUNTIME_SECONDS).contains(&policy.ttl_seconds)
+            || policy.nodes.len() != pool.nodes.len()
+            || policy.nodes.iter().zip(&pool.nodes).any(|(load, node)| {
+                load.uid != node.uid || !(1..=100).contains(&load.weight)
+            })
+        {
+            return Err("invalid or mismatched relay runtime".to_owned());
+        }
+        let ttl = Duration::from_secs(policy.ttl_seconds);
+        let weights = policy.nodes.windows(2).any(|pair| pair[0].weight != pair[1].weight)
+            .then(|| policy.nodes.iter().map(|node| node.weight).collect());
+        Ok(Self {
+            pool_version: policy.pool_version,
+            ttl,
+            expires: Instant::now() + ttl,
+            web_blocked: policy.web_blocked,
+            weights,
+        })
+    }
+
+    fn valid(&self, version: u64, now: Instant) -> bool {
+        self.pool_version == version && now < self.expires
+    }
 }
 
 // Hand-configured clients can omit 21117. Match the exact advertised
@@ -114,33 +182,55 @@ pub(crate) enum Route {
     Browser { peer_ws: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Reachable,
+    Refused,
+    Timeout,
+    ResolveFailed,
+    NetworkUnavailable,
+}
+
+impl ProbeOutcome {
+    fn uncertain(self) -> bool {
+        matches!(self, Self::Timeout | Self::ResolveFailed | Self::NetworkUnavailable)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Health {
     #[default]
     Pending,
     Down,
     Up,
-    MissedOnce,
+    MissedOnce { uncertain: bool },
+    Suspect(Instant),
 }
 
 impl Health {
-    fn update(&mut self, reachable: bool) {
-        *self = match (*self, reachable) {
-            (_, true) => Self::Up,
-            (Self::Up, false) => Self::MissedOnce,
-            (_, false) => Self::Down,
+    fn update(&mut self, result: ProbeOutcome, correlated: bool, now: Instant) {
+        *self = match *self {
+            _ if result == ProbeOutcome::Reachable => Self::Up,
+            Self::Up => Self::MissedOnce { uncertain: result.uncertain() },
+            Self::MissedOnce { uncertain: true } if correlated && result.uncertain() => {
+                Self::Suspect(now + PROBE_GRACE)
+            }
+            Self::Suspect(until) if correlated && result.uncertain() && now < until => *self,
+            _ => Self::Down,
         };
     }
 
-    fn active(self) -> bool {
-        matches!(self, Self::Up | Self::MissedOnce)
+    fn active(self, now: Instant) -> bool {
+        matches!(self, Self::Up | Self::MissedOnce { .. })
+            || matches!(self, Self::Suspect(until) if now < until)
     }
 
-    fn bit(self) -> char {
+    fn bit(self, now: Instant) -> char {
         match self {
-            Self::Pending => '?',
+            Self::Suspect(until) if now >= until => '0',
+            Self::Suspect(_) | Self::Pending => '?',
             Self::Down => '0',
-            Self::Up | Self::MissedOnce => '1',
+            Self::Up | Self::MissedOnce { .. } => '1',
         }
     }
 }
@@ -149,20 +239,23 @@ struct Entry {
     address: String,
     probe: String,
     health: Health,
+    // Independent smooth round-robin credits for native TCP and native WS.
+    credit: [i64; 2],
 }
 
 struct Installed {
     config: PoolConfig,
     // One entry per node, in Web's publication order, even for web-only nodes.
     entries: Vec<Entry>,
+    runtime: Option<Runtime>,
     native_next: usize,
     ws_next: usize,
     first_round: bool,
 }
 
 impl Installed {
-    fn eligible(&self, index: usize, route: Route) -> bool {
-        if !self.entries[index].health.active() {
+    fn eligible(&self, index: usize, route: Route, now: Instant) -> bool {
+        if !self.entries[index].health.active(now) {
             return false;
         }
         let node = &self.config.nodes[index];
@@ -173,28 +266,62 @@ impl Installed {
                 self.config.web_node_uid.as_ref()
                     .is_some_and(|uid| uid.eq_ignore_ascii_case(&node.uid))
                     && (!peer_ws || node.native_ws_enabled)
+                    && !self.runtime.as_ref().is_some_and(|r| {
+                        r.valid(self.config.version, now) && r.web_blocked
+                    })
             }
         }
     }
 
     fn choose(&mut self, route: Route) -> String {
-        let start = match route {
-            Route::Native => self.native_next,
-            Route::NativeWs => self.ws_next,
-            Route::Browser { .. } => 0,
+        let now = Instant::now();
+        let (start, lane) = match route {
+            Route::Native => (self.native_next, 0),
+            Route::NativeWs => (self.ws_next, 1),
+            Route::Browser { .. } => {
+                return (0..self.entries.len()).find(|&i| self.eligible(i, route, now))
+                    .map(|i| self.entries[i].address.clone()).unwrap_or_default();
+            }
         };
+        // Equal weights, including after expiry, use the exact 3.1 cursor.
+        let weighted = self.runtime.as_ref()
+            .filter(|r| r.valid(self.config.version, now))
+            .and_then(|r| r.weights.as_deref())
+            .filter(|weights| {
+                let mut eligible = weights.iter().enumerate().filter_map(|(i, weight)| {
+                    self.eligible(i, route, now).then_some(*weight)
+                });
+                eligible.next().is_some_and(|first| eligible.any(|weight| weight != first))
+            });
+        let mut selected = None;
+        let mut total = 0;
+        let mut best = i64::MIN;
         for offset in 0..self.entries.len() {
             let index = (start + offset) % self.entries.len();
-            if self.eligible(index, route) {
-                match route {
-                    Route::Native => self.native_next = index + 1,
-                    Route::NativeWs => self.ws_next = index + 1,
-                    Route::Browser { .. } => {}
-                }
-                return self.entries[index].address.clone();
+            if !self.eligible(index, route, now) {
+                continue;
+            }
+            let Some(weights) = weighted else {
+                selected = Some(index);
+                break;
+            };
+            let weight = i64::from(weights[index]);
+            total += weight;
+            let credit = &mut self.entries[index].credit[lane];
+            *credit += weight;
+            if *credit > best {
+                best = *credit;
+                selected = Some(index);
             }
         }
-        String::new()
+        let Some(index) = selected else { return String::new() };
+        self.entries[index].credit[lane] -= total;
+        if route == Route::Native {
+            self.native_next = index + 1;
+        } else {
+            self.ws_next = index + 1;
+        }
+        self.entries[index].address.clone()
     }
 }
 
@@ -212,6 +339,10 @@ impl RelayPool {
 
     pub(crate) fn config(&self) -> Option<PoolConfig> {
         self.lock().as_ref().map(|pool| pool.config.clone())
+    }
+
+    pub(crate) fn version(&self) -> Option<u64> {
+        self.lock().as_ref().map(|pool| pool.config.version)
     }
 
     pub(crate) fn managed(&self) -> bool {
@@ -241,11 +372,12 @@ impl RelayPool {
                 .filter(|old| old.address == address && old.probe == probe)
                 .map(|old| old.health)
                 .unwrap_or_default();
-            entries.push(Entry { address, probe, health });
+            entries.push(Entry { address, probe, health, credit: [0; 2] });
         }
         *state = Some(Installed {
             config: config.clone(),
             entries,
+            runtime: None,
             native_next: 0,
             ws_next: 0,
             first_round: true,
@@ -256,6 +388,42 @@ impl RelayPool {
             self.report.notify_one();
         }
         Ok(())
+    }
+
+    pub(crate) fn install_runtime(&self, value: serde_json::Value) -> Result<(), String> {
+        let policy = serde_json::from_value::<RuntimePolicy>(value)
+            .map_err(|_| "malformed relay runtime".to_owned());
+        let mut state = self.lock();
+        let pool = state.as_mut().ok_or("relay runtime without a pool")?;
+        // A rejected 200 invalidates the previous lease, never the static pool.
+        pool.runtime = None;
+        pool.runtime = Some(Runtime::new(policy?, &pool.config)?);
+        Ok(())
+    }
+
+    pub(crate) fn clear_runtime(&self) {
+        if let Some(pool) = self.lock().as_mut() {
+            pool.runtime = None;
+        }
+    }
+
+    pub(crate) fn runtime_valid(&self) -> bool {
+        self.lock().as_ref().is_some_and(|pool| {
+            pool.runtime.as_ref().is_some_and(|r| r.valid(pool.config.version, Instant::now()))
+        })
+    }
+
+    // A request can cross the TTL boundary while awaiting a 304.
+    pub(crate) fn renew_runtime(&self) -> bool {
+        let mut state = self.lock();
+        let Some(pool) = state.as_mut() else { return false };
+        let Some(runtime) = pool.runtime.as_mut() else { return false };
+        let now = Instant::now();
+        if !runtime.valid(pool.config.version, now) {
+            return false;
+        }
+        runtime.expires = now + runtime.ttl;
+        true
     }
 
     /// Only None permits calling the legacy selector. Some("") is a managed
@@ -272,24 +440,37 @@ impl RelayPool {
         let Some(address) = client_endpoint(address) else {
             return false;
         };
+        let now = Instant::now();
         pool.entries.iter().enumerate().any(|(i, entry)| {
-            entry.address == address && pool.eligible(i, route)
+            entry.address == address && pool.eligible(i, route, now)
         })
     }
 
     pub(crate) fn active(&self) -> Option<Vec<String>> {
         self.lock().as_ref().map(|pool| {
+            let now = Instant::now();
             pool.entries.iter()
-                .filter(|entry| entry.health.active())
+                .filter(|entry| entry.health.active(now))
                 .map(|entry| entry.address.clone())
                 .collect()
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn status(&self) -> Option<(u64, String)> {
+        self.probe_report().map(|(version, bits, _)| (version, bits))
+    }
+
+    pub(crate) fn probe_report(&self) -> Option<(u64, String, bool)> {
         self.lock().as_ref().map(|pool| {
-            let bits = pool.entries.iter().map(|entry| entry.health.bit()).collect();
-            (pool.config.version, bits)
+            let now = Instant::now();
+            let bits = pool.entries.iter().map(|entry| entry.health.bit(now)).collect();
+            // '?' is also used for cold nodes. Report joint uncertainty
+            // separately, from the same locked view of the probe bitmap.
+            let degraded = pool.entries.iter().any(|entry| {
+                matches!(entry.health, Health::Suspect(until) if now < until)
+            });
+            (pool.config.version, bits, degraded)
         })
     }
 
@@ -297,20 +478,29 @@ impl RelayPool {
         self.report.notified().await;
     }
 
-    fn apply_probe(&self, version: u64, reachable: Vec<bool>) {
+    fn apply_results(&self, version: u64, outcomes: Vec<ProbeOutcome>, now: Instant) {
         let mut state = self.lock();
         let Some(pool) = state.as_mut() else {
             return;
         };
-        if pool.config.version != version || pool.entries.len() != reachable.len() {
+        if pool.config.version != version || pool.entries.len() != outcomes.len() {
             return;
         }
+        // Only a common, ambiguous loss of all paths can defer eviction.
+        // Pending, down, removed and explicitly refused nodes never get grace.
+        let correlated = !outcomes.contains(&ProbeOutcome::Reachable)
+            && pool.entries.iter().zip(&outcomes)
+                .filter(|(entry, result)| entry.health.active(now)
+                    && !matches!(entry.health, Health::MissedOnce { uncertain: false })
+                    && result.uncertain())
+                .take(2).count() == 2;
         let mut changed = pool.first_round;
         pool.first_round = false;
-        for (entry, ok) in pool.entries.iter_mut().zip(reachable) {
-            let old = entry.health.bit();
-            entry.health.update(ok);
-            changed |= entry.health.bit() != old;
+        for (entry, result) in pool.entries.iter_mut().zip(outcomes) {
+            let old = entry.health;
+            entry.health.update(result, correlated, now);
+            changed |= entry.health.bit(now) != old.bit(now)
+                || matches!((old, entry.health), (Health::Suspect(_), Health::Down));
         }
         if changed {
             self.report.notify_one();
@@ -341,11 +531,11 @@ impl RelayPool {
                 let round = stream::iter(probes)
                     .map(probe)
                     .buffered(MAX_CONCURRENT_PROBES)
-                    .collect::<Vec<bool>>();
+                    .collect::<Vec<ProbeOutcome>>();
                 tokio::select! {
                     biased;
                     _ = self.reconfigured.notified() => continue,
-                    results = round => self.apply_probe(version, results),
+                    results = round => self.apply_results(version, results, Instant::now()),
                 }
                 tokio::select! {
                     _ = self.reconfigured.notified() => continue,
@@ -356,17 +546,41 @@ impl RelayPool {
     }
 }
 
-async fn probe(address: String) -> bool {
+async fn probe(address: String) -> ProbeOutcome {
     // Bound DNS and the connects to every address family together.
-    matches!(
-        timeout(PROBE_INTERVAL, TcpStream::connect(address)).await,
-        Ok(Ok(_))
-    )
+    let mut refused = false;
+    let completed = timeout(PROBE_INTERVAL, async {
+        let Ok(targets) = lookup_host(address).await else {
+            return ProbeOutcome::ResolveFailed;
+        };
+        let mut result = ProbeOutcome::ResolveFailed;
+        for target in targets {
+            match TcpStream::connect(target).await {
+                Ok(_) => return ProbeOutcome::Reachable,
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => refused = true,
+                Err(_) => result = ProbeOutcome::NetworkUnavailable,
+            }
+        }
+        if refused { ProbeOutcome::Refused } else { result }
+    }).await;
+    match completed {
+        Ok(result) => result,
+        Err(_) if refused => ProbeOutcome::Refused,
+        Err(_) => ProbeOutcome::Timeout,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl RelayPool {
+        fn apply_probe(&self, version: u64, reachable: Vec<bool>) {
+            self.apply_results(version, reachable.into_iter().map(|ok| {
+                if ok { ProbeOutcome::Reachable } else { ProbeOutcome::Refused }
+            }).collect(), Instant::now());
+        }
+    }
 
     fn config(version: u64, count: usize) -> PoolConfig {
         let nodes = (1..=count).map(|index| Node {
@@ -380,6 +594,186 @@ mod tests {
             probe_port: None,
         }).collect();
         PoolConfig { schema: 1, version, nodes, web_node_uid: None }
+    }
+
+    fn runtime(config: &PoolConfig, weights: &[u8]) -> serde_json::Value {
+        let nodes: Vec<_> = config.nodes.iter().zip(weights).map(|(node, weight)| {
+            serde_json::json!({
+                "uid": node.uid,
+                "weight": weight,
+                "load_band": if *weight == 100 { "normal" } else { "high" },
+            })
+        }).collect();
+        serde_json::json!({
+            "schema": 1, "pool_version": config.version,
+            "ttl_seconds": 30, "web_blocked": false, "nodes": nodes,
+        })
+    }
+
+    #[test]
+    fn reject_bad_runtime_without_changing_pool_or_probe_results() {
+        let pool = RelayPool::default();
+        let config = config(2, 2);
+        let valid = runtime(&config, &[100, 5]);
+        assert!(pool.install_runtime(valid.clone()).is_err());
+        pool.install(&config).unwrap();
+        pool.apply_probe(2, vec![true; 2]);
+        let mut swapped = valid.clone();
+        swapped["nodes"].as_array_mut().unwrap().swap(0, 1);
+        let mut bad_band = valid.clone();
+        bad_band["nodes"][0]["load_band"] = "unrecognized".into();
+        let mut wrong_version = valid.clone();
+        wrong_version["pool_version"] = 1.into();
+        let mut wrong_schema = valid.clone();
+        wrong_schema["schema"] = 2.into();
+        let mut too_long = valid.clone();
+        too_long["ttl_seconds"] = (MAX_RUNTIME_SECONDS + 1).into();
+        let mut zero_ttl = valid.clone();
+        zero_ttl["ttl_seconds"] = 0.into();
+        for rejected in [
+            serde_json::Value::Null, wrong_version, wrong_schema, swapped, bad_band,
+            too_long, zero_ttl, runtime(&config, &[100]), runtime(&config, &[0, 1]),
+            runtime(&config, &[100, 101]),
+        ] {
+            pool.install_runtime(valid.clone()).unwrap();
+            assert!(pool.runtime_valid());
+            assert!(pool.install_runtime(rejected).is_err());
+            assert!(!pool.runtime_valid());
+            assert!(!pool.renew_runtime());
+            assert_eq!(pool.status(), Some((2, "11".into())));
+            assert_eq!(pool.config().as_ref(), Some(&config));
+        }
+    }
+
+    #[test]
+    fn expired_runtime_cannot_be_renewed_and_web_block_only_applies_to_browser() {
+        let pool = RelayPool::default();
+        let mut published = config(2, 2);
+        published.web_node_uid = Some(published.nodes[0].uid.clone());
+        published.nodes[0].native_ws_enabled = true;
+        pool.install(&published).unwrap();
+        pool.apply_probe(2, vec![true; 2]);
+        assert!(!pool.renew_runtime());
+        let mut policy = runtime(&published, &[100, 5]);
+        policy["web_blocked"] = true.into();
+        pool.install_runtime(policy.clone()).unwrap();
+        assert!(pool.renew_runtime());
+        let web = Route::Browser { peer_ws: true };
+        assert_eq!(pool.choose(web).unwrap(), "");
+        assert!(!pool.allows(web, "relay1.example"));
+        assert!(pool.allows(Route::NativeWs, "relay1.example"));
+        assert!(pool.allows(Route::Native, "relay2.example"));
+        assert_eq!(pool.choose(Route::Native).unwrap(), "relay1.example:21117");
+        pool.lock().as_mut().unwrap().runtime.as_mut().unwrap().expires = Instant::now();
+        assert!(!pool.runtime_valid());
+        assert!(!pool.renew_runtime());
+        assert_eq!(pool.choose(web).unwrap(), "relay1.example:21117");
+        assert_eq!(pool.choose(Route::Native).unwrap(), "relay2.example:21117");
+        pool.install_runtime(policy).unwrap();
+        pool.install(&published).unwrap();
+        assert!(pool.runtime_valid());
+        pool.install(&config(3, 0)).unwrap();
+        assert!(!pool.renew_runtime());
+        assert_eq!(pool.choose(Route::Native).unwrap(), "");
+        pool.install_runtime(runtime(&config(3, 0), &[])).unwrap();
+        assert!(pool.renew_runtime());
+        pool.clear_runtime();
+        assert!(!pool.renew_runtime());
+    }
+
+    #[test]
+    fn smooth_weighting_preserves_independent_transport_rotation_and_health() {
+        let pool = RelayPool::default();
+        let mut published = config(1, 3);
+        for node in &mut published.nodes {
+            node.native_ws_enabled = true;
+        }
+        pool.install(&published).unwrap();
+        pool.apply_probe(1, vec![true, true, false]);
+        let tcp = Route::Native;
+        let ws = Route::NativeWs;
+        let a = "relay1.example:21117";
+        let b = "relay2.example:21117";
+        for index in 0..11 {
+            // Repeated HTTP 200s must not erase accumulated credits.
+            pool.install_runtime(runtime(&published, &[100, 10, 100])).unwrap();
+            let expected = if index == 5 { b } else { a };
+            assert_eq!(pool.choose(tcp).unwrap(), expected);
+            assert_eq!(pool.choose(ws).unwrap(), expected);
+        }
+        assert!(!pool.lock().as_ref().unwrap().first_round);
+        assert_eq!(pool.status(), Some((1, "110".into())));
+        pool.install_runtime(runtime(&published, &[5, 5, 100])).unwrap();
+        assert_eq!(pool.choose(tcp).unwrap(), b);
+        assert_eq!(pool.choose(tcp).unwrap(), a);
+        assert_eq!(pool.choose(ws).unwrap(), b);
+        pool.install_runtime(runtime(&published, &[5, 100, 100])).unwrap();
+        assert_eq!(pool.choose(tcp).unwrap(), b);
+        assert!(pool.allows(tcp, a));
+        assert!(!pool.allows(tcp, "relay3.example"));
+    }
+
+    #[test]
+    fn prior_refusal_does_not_turn_into_a_joint_probe_outage() {
+        use ProbeOutcome::*;
+        let pool = RelayPool::default();
+        pool.install(&config(1, 2)).unwrap();
+        let now = Instant::now();
+        assert_eq!(pool.probe_report(), Some((1, "??".into(), false)));
+        pool.apply_results(1, vec![Reachable; 2], now);
+        pool.apply_results(1, vec![Refused, Timeout], now);
+        pool.apply_results(1, vec![Timeout; 2], now);
+        assert_eq!(pool.probe_report(), Some((1, "00".into(), false)));
+        pool.apply_results(1, vec![Reachable; 2], now);
+        for _ in 0..2 {
+            pool.apply_results(1, vec![Timeout; 2], now);
+        }
+        assert_eq!(pool.probe_report(), Some((1, "??".into(), true)));
+    }
+
+    #[test]
+    fn correlated_uncertainty_grants_bounded_grace_only_to_prior_active_nodes() {
+        use ProbeOutcome::*;
+        let pool = RelayPool::default();
+        pool.install(&config(1, 5)).unwrap();
+        pool.apply_probe(1, vec![true, true, true, true, false]);
+        let loss = vec![Timeout, ResolveFailed, NetworkUnavailable, Refused, Timeout];
+        let now = Instant::now();
+        pool.apply_results(1, loss.clone(), now);
+        assert_eq!(pool.status(), Some((1, "11110".into())));
+        pool.apply_results(1, loss.clone(), now);
+        assert_eq!(pool.status(), Some((1, "???00".into())));
+        assert_eq!(pool.active().unwrap().len(), 3);
+        assert!(pool.allows(Route::Native, "relay1.example"));
+        pool.apply_results(1, loss.clone(), now + PROBE_INTERVAL);
+        pool.apply_results(1, loss, now + PROBE_GRACE);
+        assert_eq!(pool.status(), Some((1, "00000".into())));
+        assert_eq!(pool.choose(Route::Native).unwrap(), "");
+        pool.apply_results(1, vec![Reachable; 5], now + PROBE_GRACE);
+        assert_eq!(pool.status(), Some((1, "11111".into())));
+    }
+
+    #[test]
+    fn healthy_alternative_refusal_or_admin_removal_preempts_grace() {
+        use ProbeOutcome::*;
+        let pool = RelayPool::default();
+        pool.install(&config(1, 3)).unwrap();
+        let now = Instant::now();
+        pool.apply_results(1, vec![Reachable; 3], now);
+        for _ in 0..2 {
+            pool.apply_results(1, vec![Timeout, Timeout, Reachable], now);
+        }
+        assert_eq!(pool.status(), Some((1, "001".into())));
+        pool.apply_results(1, vec![Reachable; 3], now);
+        for _ in 0..2 {
+            pool.apply_results(1, vec![Timeout; 3], now);
+        }
+        assert_eq!(pool.status(), Some((1, "???".into())));
+        pool.apply_results(1, vec![Timeout, Refused, Timeout], now);
+        assert_eq!(pool.status(), Some((1, "?0?".into())));
+        pool.install(&config(2, 0)).unwrap();
+        pool.apply_results(1, vec![Reachable; 3], now);
+        assert_eq!(pool.choose(Route::Native).unwrap(), "");
     }
 
     #[test]

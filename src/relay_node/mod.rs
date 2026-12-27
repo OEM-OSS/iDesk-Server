@@ -1,5 +1,8 @@
 //! Managed relay lifecycle. Legacy hbbr never enters this module.
 pub(crate) mod config;
+mod heartbeat;
+pub(crate) mod metrics;
+mod procfs;
 mod snapshot;
 mod sync;
 
@@ -10,6 +13,7 @@ use snapshot::Snapshot;
 use std::{
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
 };
 
 struct Current {
@@ -17,11 +21,17 @@ struct Current {
     // A report can revoke the token while a configuration GET is in flight.
     // A reply from before that rejection may never reopen the gate.
     denied_generation: u64,
+    // Ephemeral: a saved configuration never authorizes a heartbeat.
+    binding: heartbeat::Binding,
 }
 
 pub(crate) struct Node {
     settings: Settings,
     instance: String,
+    boot_id: String,
+    started: Instant,
+    heartbeat_ready: tokio::sync::Notify,
+    register_again: tokio::sync::Notify,
     listen: Listen,
     pinned: Option<String>,
     current: Mutex<Current>,
@@ -60,9 +70,17 @@ impl Node {
         Ok(Arc::new(Self {
             settings,
             instance,
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            started: Instant::now(),
+            heartbeat_ready: tokio::sync::Notify::new(),
+            register_again: tokio::sync::Notify::new(),
             listen,
             pinned,
-            current: Mutex::new(Current { saved, denied_generation: 0 }),
+            current: Mutex::new(Current {
+                saved,
+                denied_generation: 0,
+                binding: heartbeat::Binding::default(),
+            }),
             control,
         }))
     }
@@ -72,7 +90,11 @@ impl Node {
     }
 
     fn deny(&self) {
-        let mut current = self.state();
+        self.deny_locked(&mut self.state());
+    }
+
+    fn deny_locked(&self, current: &mut Current) {
+        current.binding.pause();
         self.control.pause();
         current.denied_generation += 1;
         if let Some(saved) = current.saved.as_mut() {

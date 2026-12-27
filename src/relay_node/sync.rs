@@ -1,10 +1,11 @@
 //! One serial poller. Data forwarding never waits for an HTTP request.
 use super::{
     config::Config,
+    heartbeat,
     snapshot::{Snapshot, MAX_BODY},
     Node,
 };
-use hbb_common::{log, tokio::time::sleep, ResultType};
+use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
 use reqwest::{header, redirect::Policy, Client, RequestBuilder, Response, StatusCode};
 use std::{sync::Arc, time::Duration};
 
@@ -35,7 +36,7 @@ impl Failure {
     }
 }
 
-fn retry_after(value: &str) -> u64 {
+pub(super) fn retry_after(value: &str) -> u64 {
     value.parse::<u64>().ok().or_else(|| {
         let at = chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp();
         Some(at.saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64)
@@ -46,6 +47,7 @@ pub(crate) struct Sync {
     node: Arc<Node>,
     client: Client,
     registered: bool,
+    advertised: bool,
     last_error: Option<Failure>,
     backoff: u64,
 }
@@ -60,7 +62,7 @@ impl Sync {
             client = client.no_proxy();
         }
         let client = client.build()?;
-        Ok(Self { node, client, registered: false, last_error: None, backoff: 5 })
+        Ok(Self { node, client, registered: false, advertised: false, last_error: None, backoff: 5 })
     }
 
     pub(super) async fn register_until_ready(&mut self) {
@@ -72,6 +74,9 @@ impl Sync {
     }
 
     pub(super) async fn run(mut self) {
+        // Only reached after both listeners are bound. A snapshot alone
+        // leaves the sender asleep until this process successfully registers.
+        tokio::spawn(heartbeat::run(self.node.clone(), self.client.clone()));
         loop {
             match self.poll().await {
                 Ok(confirmed) => {
@@ -83,10 +88,28 @@ impl Sync {
                         let seconds = self.node.state().saved.as_ref()
                             .map_or(15, |s| s.config.poll_interval);
                         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
-                        sleep(Duration::from_millis(seconds * 1_000 + jitter)).await;
+                        self.wait(Duration::from_millis(seconds * 1_000 + jitter)).await;
                     }
                 }
                 Err(error) => self.retry(error).await,
+            }
+        }
+    }
+
+    async fn wait(&self, duration: Duration) {
+        let delay = sleep(duration);
+        tokio::pin!(delay);
+        loop {
+            tokio::select! {
+                _ = &mut delay => break,
+                _ = self.node.register_again.notified(), if self.registered => {
+                    // A conflict caught during a GET may already have been
+                    // resolved. A leftover permit must not skip backoff.
+                    let state = self.node.state();
+                    if state.binding.rebind_requested() || state.saved.as_ref().is_some_and(|s| s.revoked) {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -98,22 +121,27 @@ impl Sync {
         };
         if matches!(error, Failure::Denied | Failure::Identity) {
             self.registered = false;
+            self.node.state().binding.pause();
         }
         self.last_error = Some(error);
         self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
         log::warn!("Relay node: {}, retrying after {delay}s", error.code());
-        sleep(Duration::from_secs(delay)).await;
+        self.wait(Duration::from_secs(delay)).await;
     }
 
     fn request(&mut self) -> (RequestBuilder, u64) {
         let node = &self.node;
-        let state = node.state();
-        let current = state.saved.as_ref();
-        let applied = current.filter(|s| !s.revoked).map_or(0, |s| s.config.config_version);
-        let key = current.map(|s| &s.key_fingerprint).or(node.pinned.as_ref());
-        if applied == 0 {
+        let mut state = node.state();
+        let applied = state.saved.as_ref().filter(|s| !s.revoked)
+            .map_or(0, |s| s.config.config_version);
+        if applied == 0 || state.binding.rebind_requested() {
             self.registered = false;
         }
+        if !self.registered {
+            state.binding.pause();
+        }
+        let current = state.saved.as_ref();
+        let key = current.map(|s| &s.key_fingerprint).or(node.pinned.as_ref());
         let url = &node.settings.url;
         let mut request = if self.registered {
             self.client.get(format!("{url}/api/relay-node/config"))
@@ -127,6 +155,8 @@ impl Sync {
                 arch => arch,
             };
             self.client.post(format!("{url}/api/relay-node/register"))
+                .header("X-IDesk-Boot-Id", node.boot_id.as_str())
+                .header("X-IDesk-Heartbeat-Capability", "1")
                 .json(&serde_json::json!({
                     "node_uid": node.settings.uid,
                     "instance_uid": node.instance,
@@ -152,14 +182,14 @@ impl Sync {
         let (request, generation) = self.request();
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let was_registered = self.registered;
+        let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
         match response.status() {
             StatusCode::OK => {
                 let config = read_config(response).await?;
                 self.node.install(config, generation)?;
-                self.registered = true;
-                Ok(was_registered)
+                self.confirm(was_registered, generation, supported)
             }
-            StatusCode::NOT_MODIFIED if was_registered => Ok(true),
+            StatusCode::NOT_MODIFIED if was_registered => self.confirm(true, generation, supported),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.node.deny();
                 Err(Failure::Denied)
@@ -173,6 +203,32 @@ impl Sync {
             }
             _ => Err(Failure::Unavailable),
         }
+    }
+
+    fn confirm(&mut self, was_get: bool, generation: u64, supported: bool) -> Result<bool, Failure> {
+        let mut state = self.node.state();
+        if state.denied_generation != generation {
+            return Err(Failure::Denied);
+        }
+        if !was_get {
+            self.registered = true;
+            if supported {
+                state.binding.grant();
+                self.node.heartbeat_ready.notify_one();
+            }
+        } else if state.binding.rebind_requested() || (supported && !self.advertised) {
+            // A 409 may have arrived during this GET. A capability first
+            // seen after upgrading Web also requires a real boot binding.
+            self.registered = false;
+        } else if !supported {
+            // A rollback to an older console must stop the sender as well.
+            state.binding.pause();
+        }
+        // A GET-only advertisement must not cause a tight POST/GET loop.
+        if was_get || supported {
+            self.advertised = supported;
+        }
+        Ok(was_get && self.registered)
     }
 }
 
@@ -246,13 +302,11 @@ mod tests {
     use super::*;
     use crate::{relay_node::config::Settings, relay_server::RelayControl};
 
-    #[test]
-    fn rejected_updates_never_replace_a_good_snapshot_or_reopen_after_denial() {
-        let temp = tempfile::tempdir().unwrap();
-        let node = Node::prepare(
+    fn managed_node(temp: &tempfile::TempDir) -> Arc<Node> {
+        Node::prepare(
             Settings {
                 url: "https://console.example".into(),
-                uid: uuid::Uuid::new_v4().to_string(),
+                uid: uuid::Uuid::from_u128(1).to_string(),
                 dir: temp.path().join("relay"),
                 token: "x".repeat(48),
             },
@@ -260,15 +314,25 @@ mod tests {
             21117,
             "",
             Arc::new(RelayControl::new(true)),
-        ).unwrap();
-        let cfg: Config = serde_json::from_value(serde_json::json!({
+        ).unwrap()
+    }
+
+    fn initial_config(node: &Node) -> Config {
+        serde_json::from_value(serde_json::json!({
             "schema": 1, "node_uid": node.settings.uid, "name": "relay", "enabled": true,
             "config_version": 3, "public_key": base64::encode([7; 32]), "relay_group": "default",
             "advertise": {"host":"relay.example.org", "port":32117},
             "listen": {"host":"0.0.0.0", "port":21117}, "poll_interval":15,
             "limits": {"single":128, "total":1024, "slowDown":true,
                        "slowAfter":30, "slowAbove":66, "slowTo":32}
-        })).unwrap();
+        })).unwrap()
+    }
+
+    #[test]
+    fn rejected_updates_never_replace_a_good_snapshot_or_reopen_after_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let cfg = initial_config(&node);
         node.install(cfg.clone(), 0).unwrap();
         assert!(node.control.accepts(0));
         let load = || Snapshot::load(&node.settings, &node.instance).unwrap().unwrap();
@@ -304,5 +368,65 @@ mod tests {
         assert_eq!(retry_after("invalid"), 0);
         assert_eq!(retry_after("600"), MAX_BACKOFF);
         assert_eq!(retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_and_a_get_never_grant_a_boot_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = managed_node(&temp);
+        first.install(initial_config(&first), 0).unwrap();
+        let node = managed_node(&temp);
+        assert_ne!(node.boot_id, first.boot_id);
+        assert_eq!(node.instance, first.instance);
+        assert!(node.state().saved.is_some());
+        let mut sync = Sync::new(node.clone()).unwrap();
+        assert!(node.heartbeat_context().is_none());
+        let register = sync.request().0.build().unwrap();
+        assert_eq!(register.method(), reqwest::Method::POST);
+        assert_eq!(register.headers()["x-idesk-boot-id"], node.boot_id.as_str());
+        assert_eq!(register.headers()["x-idesk-heartbeat-capability"], "1");
+        // Old POST, then a live upgrade advertised via GET (also on 304).
+        assert!(!sync.confirm(false, 0, false).unwrap());
+        assert!(!sync.confirm(true, 0, true).unwrap());
+        assert!(node.heartbeat_context().is_none());
+        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::POST);
+        // A broken GET-only advertisement must not spin.
+        sync.confirm(false, 0, false).unwrap();
+        assert!(sync.confirm(true, 0, true).unwrap());
+        assert!(node.heartbeat_context().is_none());
+        sync.confirm(true, 0, false).unwrap();
+        assert!(!sync.confirm(true, 0, true).unwrap());
+        sync.confirm(false, 0, true).unwrap();
+        assert!(node.heartbeat_context().is_some());
+        sync.confirm(true, 0, false).unwrap();
+        assert!(node.heartbeat_context().is_none());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_conflict_beats_inflight_get_and_an_old_denial_cannot_revoke_a_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        node.install(initial_config(&node), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let (lease, _, _) = node.heartbeat_context().unwrap();
+        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::GET);
+        node.heartbeat_response(lease, StatusCode::CONFLICT, None);
+        assert!(node.heartbeat_context().is_none());
+        assert!(!sync.confirm(true, 0, true).unwrap());
+        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::POST);
+        assert!(node.heartbeat_context().is_none());
+        sync.confirm(false, 0, true).unwrap();
+        let (next, _, _) = node.heartbeat_context().unwrap();
+        assert_ne!(lease, next);
+        node.heartbeat_response(lease, StatusCode::FORBIDDEN, None);
+        assert_eq!(node.heartbeat_response(next, StatusCode::TOO_MANY_REQUESTS, Some("90")),
+            Duration::from_secs(90));
+        node.heartbeat_response(next, StatusCode::SERVICE_UNAVAILABLE, None);
+        assert!(node.control.accepting_new_pairs());
+        node.heartbeat_response(next, StatusCode::UNAUTHORIZED, None);
+        assert!(!node.control.accepting_new_pairs());
+        assert!(node.heartbeat_context().is_none());
+        assert!(matches!(sync.confirm(true, 0, true), Err(Failure::Denied)));
     }
 }

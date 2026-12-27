@@ -1,7 +1,7 @@
 //! Managed relay contract against a loopback console and the real binary.
 use axum::{
     extract::Extension,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -52,6 +52,9 @@ struct Console {
     applied: Option<u64>,
     reports: Vec<Value>,
     deny_reports: bool,
+    heartbeat_enabled: bool,
+    boots: Vec<String>,
+    heartbeats: Vec<(usize, Value)>,
 }
 
 type State = Arc<Mutex<Console>>;
@@ -64,27 +67,58 @@ fn authenticated(headers: &HeaderMap, console: &Console, registration: bool) -> 
         }))
 }
 
+fn configuration(c: &Console) -> (StatusCode, HeaderMap, Json<Value>) {
+    let mut out = HeaderMap::new();
+    if c.heartbeat_enabled && c.status == StatusCode::OK {
+        out.insert("x-idesk-heartbeat", HeaderValue::from_static("1"));
+    }
+    (c.status, out, Json(c.body.clone()))
+}
+
 async fn register(
     Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let mut c = state.lock().unwrap();
     if !authenticated(&headers, &c, true) {
-        return (StatusCode::UNAUTHORIZED, Json(Value::Null));
+        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(Value::Null));
+    }
+    if headers.get("x-idesk-heartbeat-capability").is_some_and(|v| v == "1") {
+        let boot = headers.get("x-idesk-boot-id").and_then(|v| v.to_str().ok());
+        c.boots.push(boot.unwrap_or_default().to_owned());
     }
     c.registrations.push(body);
-    (c.status, Json(c.body.clone()))
+    configuration(&c)
 }
 
 async fn poll(
     Extension(state): Extension<State>, headers: HeaderMap,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let mut c = state.lock().unwrap();
     if !authenticated(&headers, &c, false) {
-        return (StatusCode::FORBIDDEN, Json(Value::Null));
+        return (StatusCode::FORBIDDEN, HeaderMap::new(), Json(Value::Null));
     }
     c.applied = headers.get("x-idesk-applied-version")
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
-    (c.status, Json(c.body.clone()))
+    configuration(&c)
+}
+
+async fn heartbeat(
+    Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut c = state.lock().unwrap();
+    let fingerprint: String = sodiumoxide::crypto::hash::sha256::hash(&[7; 32])
+        .0.iter().map(|b| format!("{b:02x}")).collect();
+    if !authenticated(&headers, &c, false)
+        || headers.get("x-idesk-key-fingerprint").and_then(|v| v.to_str().ok()) != Some(fingerprint.as_str())
+    {
+        return (StatusCode::UNAUTHORIZED, Json(Value::Null));
+    }
+    let registrations = c.registrations.len();
+    c.heartbeats.push((registrations, body));
+    if c.heartbeats.len() == 1 {
+        return (StatusCode::CONFLICT, Json(Value::Null));
+    }
+    (StatusCode::OK, Json(json!({"accepted":true, "interval_seconds":10})))
 }
 
 async fn report(
@@ -108,12 +142,14 @@ fn console(body: Value) -> (String, State) {
     let state = Arc::new(Mutex::new(Console {
         status: StatusCode::OK, body, registrations: Vec::new(), applied: None,
         reports: Vec::new(), deny_reports: false,
+        heartbeat_enabled: false, boots: Vec::new(), heartbeats: Vec::new(),
     }));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/desk", listener.local_addr().unwrap());
     let app = Router::new()
         .route("/desk/api/relay-node/register", post(register))
         .route("/desk/api/relay-node/config", get(poll))
+        .route("/desk/api/relay-node/heartbeat", post(heartbeat))
         .route("/desk/api/relay-node/relay-sessions", post(report))
         .layer(Extension(state.clone()));
     tokio::spawn(async move {
@@ -273,6 +309,10 @@ async fn identity_precedes_registration_and_offline_restart_requires_valid_snaps
     let relay = start(root, &url, port);
     listening(port).await;
     assert_eq!(state.lock().unwrap().registrations.last().unwrap()["instance_uid"], uid.trim());
+    {
+        let c = state.lock().unwrap();
+        assert_ne!(c.boots.first().unwrap(), c.boots.last().unwrap());
+    }
     let saved = snapshot(root);
     assert_eq!(saved["config_version"], 1);
     assert!(!saved.to_string().contains(TOKEN));
@@ -285,6 +325,49 @@ async fn identity_precedes_registration_and_offline_restart_requires_valid_snaps
     let mut a = join(port, "offline", "").await;
     let mut b = join(port, "offline", "123456789").await;
     transfer(&mut a, &mut b).await;
+    assert!(state.lock().unwrap().heartbeats.is_empty());
+}
+
+#[tokio::test]
+async fn heartbeat_requires_registration_and_conflict_wakes_a_slow_config_poller() {
+    let port = 31556;
+    let dir = fixture();
+    let (url, state) = console(config(port, 1, true, 512));
+    let _relay = start(dir.path(), &url, port);
+    until(|| state.lock().unwrap().applied == Some(1)).await;
+    {
+        let mut c = state.lock().unwrap();
+        assert!(c.heartbeats.is_empty(), "old console has not negotiated heartbeat");
+        // An in-place upgrade advertises support on GET. The new config
+        // interval is too long to recover from a heartbeat 409 by polling.
+        c.heartbeat_enabled = true;
+        c.body = config(port, 2, true, 512);
+        c.body["poll_interval"] = json!(300);
+    }
+    until(|| !state.lock().unwrap().heartbeats.is_empty()).await;
+    until(|| state.lock().unwrap().heartbeats.len() >= 2).await;
+    let c = state.lock().unwrap();
+    assert_eq!(c.heartbeats[0].0, 2, "GET cannot grant permission to send");
+    assert_eq!(c.heartbeats[1].0, 3, "409 must trigger another POST before resuming");
+    assert_eq!(c.boots.len(), 3);
+    let first = &c.heartbeats[0].1;
+    assert_eq!(first["sample_ms"], 0);
+    assert_eq!(first.get("throughput_bps"), Some(&Value::Null));
+    assert!(first.get("rss_bytes").is_some() && first.get("cpu_pct").is_some());
+    assert!(c.heartbeats[1].1["sample_ms"].as_u64().unwrap() > 0);
+    assert_eq!(c.heartbeats[1].1["throughput_bps"], 0);
+    assert!(uuid::Uuid::parse_str(&c.boots[0]).is_ok());
+    assert!(c.boots.iter().all(|boot| boot == &c.boots[0]));
+    for (_, sample) in &c.heartbeats {
+        assert_eq!(sample["schema"], 1);
+        assert_eq!(sample["boot_id"], c.boots[0]);
+        assert_eq!(sample["applied_version"], 2);
+        assert_eq!(sample["accepting_new_pairs"], true);
+        assert_eq!(sample["active_pairs"], 0);
+        assert_eq!(sample["waiting_pairs"], 0);
+        assert_eq!(sample["forwarded_bytes_total"], "0");
+    }
+    assert!(c.heartbeats[1].1["seq"].as_u64().unwrap() > c.heartbeats[0].1["seq"].as_u64().unwrap());
 }
 
 #[tokio::test]
