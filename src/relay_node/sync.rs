@@ -9,7 +9,7 @@ use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
 use reqwest::{header, redirect::Policy, Client, RequestBuilder, Response, StatusCode};
 use std::{sync::Arc, time::Duration};
 
-const MAX_BACKOFF: u64 = 300;
+pub(super) const MAX_BACKOFF: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
 enum Failure {

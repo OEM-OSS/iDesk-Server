@@ -1,6 +1,6 @@
 //! The poller grants one process-local lease per negotiated registration.
 //! Notify wakes a sleeper; the state under Node::current is authoritative.
-use super::{metrics, sync::retry_after, Node};
+use super::{metrics, sync::{retry_after, MAX_BACKOFF}, Node};
 use hbb_common::{log, tokio};
 use reqwest::{header, Client, StatusCode};
 use serde_derive::Serialize;
@@ -14,6 +14,7 @@ pub(super) struct Binding {
     generation: u64,
     active: bool,
     rebind: bool,
+    conflicts: u8,
 }
 
 impl Binding {
@@ -34,6 +35,21 @@ impl Binding {
 
     fn lease(&self) -> Option<u64> {
         self.active.then_some(self.generation)
+    }
+
+    // A successful registration alone does not mean heartbeat delivery recovered.
+    fn interval(&mut self, status: StatusCode) -> Duration {
+        match status {
+            StatusCode::CONFLICT => {
+                let factor = 1u32 << self.conflicts.min(31);
+                self.conflicts = self.conflicts.saturating_add(1);
+                return (INTERVAL * factor).min(Duration::from_secs(MAX_BACKOFF));
+            }
+            StatusCode::OK | StatusCode::NO_CONTENT
+            | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => self.conflicts = 0,
+            _ => {}
+        }
+        INTERVAL
     }
 }
 
@@ -66,6 +82,7 @@ impl Node {
         if state.binding.lease() != Some(lease) {
             return INTERVAL;
         }
+        let interval = state.binding.interval(status);
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.deny_locked(&mut state);
@@ -81,7 +98,7 @@ impl Node {
             }
             _ => {}
         }
-        INTERVAL
+        interval
     }
 }
 
@@ -108,6 +125,7 @@ pub(super) async fn run(node: Arc<Node>, client: Client) {
         };
         let result = client.post(url.as_str())
             .bearer_auth(&node.settings.token)
+            .header(header::ACCEPT, "application/json")
             .header("X-IDesk-Instance", node.instance.as_str())
             .header("X-IDesk-Key-Fingerprint", fingerprint)
             .timeout(TIMEOUT)
@@ -134,5 +152,27 @@ pub(super) async fn run(node: Arc<Node>, client: Client) {
         failing = !ok;
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
         tokio::time::sleep_until(next + Duration::from_millis(jitter)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicts_back_off_across_registrations_until_delivery_or_denial() {
+        let mut binding = Binding::default();
+        for reset in [StatusCode::OK, StatusCode::NO_CONTENT, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            for seconds in [10, 20, 40, 80, 160, 300, 300] {
+                binding.pause();
+                binding.grant();
+                assert_eq!(binding.interval(StatusCode::CONFLICT), Duration::from_secs(seconds));
+            }
+            for _ in 0..300 {
+                assert_eq!(binding.interval(StatusCode::CONFLICT).as_secs(), MAX_BACKOFF);
+            }
+            binding.interval(reset);
+        }
+        assert_eq!(binding.interval(StatusCode::CONFLICT), INTERVAL);
     }
 }
