@@ -1146,6 +1146,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_eof_releases_handshake_without_a_pair() {
+        let permits = Arc::new(Semaphore::new(1));
+        let handshake = Handshake {
+            control: Arc::new(RelayControl::new(false)),
+            generation: 0,
+            permit: permits.clone().try_acquire_owned().unwrap(),
+        };
+        let (stream, remote) = tokio::io::duplex(64);
+        let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
+        let before = (COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes());
+        drop(remote);
+        timeout(1000, make_pair_(FramedStream::from(stream, addr), addr, "", handshake)).await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
+        assert_eq!((COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes()), before);
+    }
+
+    #[tokio::test]
     async fn successful_payloads_count_once_and_failed_writes_do_not_count() {
         let counters = Counters::new();
         let mut a = TestStream { data: None, stalled: false };

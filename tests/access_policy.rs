@@ -1084,6 +1084,57 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     let received = relay_round_trip(port, &mut controller, ack).await;
     assert!(received.refuse_reason.is_empty() && received.uuid.is_empty() && received.relay_server.is_empty());
 
+    // The controller prefers C alone, but B has the lowest total RTT.
+    let b_uid = node_b["uid"].as_str().unwrap();
+    let c_uid = node_c["uid"].as_str().unwrap();
+    let hints = |x, y| serde_json::json!({
+        "schema": 1, "pool_version": 1,
+        "samples": [[b_uid, x, true, 0], [c_uid, y, true, 0]]
+    }).to_string().into_bytes();
+    let mut registration = RendezvousMessage::new();
+    registration.set_register_peer(RegisterPeer {
+        id: target.id.clone(), relay_hints: hints(10, 180).into(), ..Default::default()
+    });
+    target.sock.send_to(&registration.write_to_bytes().unwrap(), format!("127.0.0.1:{port}")).await.unwrap();
+    assert!(target.forwarded(3000).await.unwrap().has_register_peer_response());
+    let mut controller = connect(port).await;
+    let mut start = RendezvousMessage::new();
+    start.set_punch_hole_request(PunchHoleRequest {
+        id: target.id.clone(), licence_key: key.clone(), force_relay: true,
+        relay_hints: hints(30, 8).into(), ..Default::default()
+    });
+    send(&mut controller, start).await;
+    let offer = target.forwarded(3000).await.unwrap();
+    assert_eq!(offer.punch_hole().relay_server, addr_b);
+    let original = uuid::Uuid::new_v4().to_string();
+    let received = relay_round_trip(port, &mut controller, RelayResponse {
+        socket_addr: offer.punch_hole().socket_addr.clone(), relay_server: addr_b.clone(),
+        uuid: original.clone(), ..Default::default()
+    }).await;
+    assert_eq!(received.relay_uid, b_uid);
+    assert_eq!(received.uuid, original);
+    let mut next = connect(port).await;
+    let new_uuid = uuid::Uuid::new_v4().to_string();
+    let mut retry = RendezvousMessage::new();
+    retry.set_request_relay(RequestRelay {
+        id: target.id.clone(), uuid: new_uuid.clone(), relay_server: addr_b.clone(),
+        relay_hints: serde_json::json!({
+            "schema":1, "pool_version":1, "excluded_relays":[b_uid]
+        }).to_string().into_bytes().into(), ..Default::default()
+    });
+    send(&mut next, retry).await;
+    let routed = target.forwarded(3000).await.unwrap();
+    let forwarded = routed.request_relay();
+    assert!(forwarded.relay_hints.is_empty());
+    assert_eq!(forwarded.uuid, new_uuid);
+    assert_eq!(forwarded.relay_server, addr_c);
+    let confirmed = relay_round_trip(port, &mut next, RelayResponse {
+        socket_addr: forwarded.socket_addr.clone(), ..Default::default()
+    }).await;
+    assert_eq!(confirmed.uuid, new_uuid);
+    assert_eq!(confirmed.relay_uid, c_uid);
+    assert_eq!(confirmed.relay_server, addr_c);
+
     set_policy(&console, serde_json::json!({
         "mode": "open", "relay_pool": {"schema": 1, "version": 2, "nodes": [node_c]}
     }));

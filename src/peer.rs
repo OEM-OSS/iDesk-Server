@@ -67,6 +67,8 @@ pub(crate) struct PeerInfo {
 
 pub(crate) struct Peer {
     pub(crate) stream: Option<Registration>,
+    // Only the last report for this registered endpoint, never persisted.
+    pub(crate) relay_report: Option<Arc<crate::relay_pool::Report>>,
     pub(crate) socket_addr: SocketAddr,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
@@ -82,6 +84,7 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             stream: None,
+            relay_report: None,
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
             guid: Vec::new(),

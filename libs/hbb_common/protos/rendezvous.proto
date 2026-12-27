@@ -13,6 +13,7 @@ message IdPk {
 }
 
 message RegisterPeer {
+  bytes relay_hints = 100; // iDesk routing v1
   string id = 1;
   int32 serial = 2;
 }
@@ -29,6 +30,7 @@ enum ConnType {
 message RegisterPeerResponse { bool request_pk = 2; }
 
 message PunchHoleRequest { 
+  bytes relay_hints = 100; // iDesk routing v1
   string id = 1; 
   NatType nat_type = 2;
   string licence_key = 3;
@@ -118,6 +120,7 @@ message RegisterPk {
 }
 
 message RegisterPkResponse {
+  bool relay_reporting = 100; // iDesk routing v1
   enum Result {
     OK = 0;
     UUID_MISMATCH = 2;
@@ -161,6 +164,7 @@ message ConfigUpdate {
 }
 
 message RequestRelay {
+  bytes relay_hints = 100; // iDesk routing v1
   string id = 1;
   string uuid = 2;
   bytes socket_addr = 3;
@@ -175,6 +179,7 @@ message RequestRelay {
 }
 
 message RelayResponse {
+  string relay_uid = 100; // iDesk routing v1
   bytes socket_addr = 1;
   string uuid = 2;
   string relay_server = 3;

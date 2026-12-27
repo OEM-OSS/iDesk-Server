@@ -62,12 +62,13 @@ struct RuntimePolicy {
 #[derive(Deserialize)]
 struct RuntimeNode {
     uid: String,
-    #[serde(rename = "load_band")]
-    _band: LoadBand,
+    load_band: LoadBand,
+    #[serde(default)]
+    web_ready: Option<bool>,
     weight: u8,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LoadBand {
     Normal,
@@ -84,6 +85,7 @@ struct Runtime {
     web_blocked: bool,
     // The common equal-weight case keeps the O(1) healthy round-robin path.
     weights: Option<Vec<u8>>,
+    nodes: Vec<RuntimeNode>,
 }
 
 impl Runtime {
@@ -106,6 +108,7 @@ impl Runtime {
             expires: Instant::now() + ttl,
             web_blocked: policy.web_blocked,
             weights,
+            nodes: policy.nodes,
         })
     }
 
@@ -180,6 +183,96 @@ pub(crate) enum Route {
     Native,
     NativeWs,
     Browser { peer_ws: bool },
+    Mapped { peer_ws: bool },
+}
+
+// v1 is a bounded extension on existing messages. Validate before retaining
+// anything on Peer. Hints never contribute authority or create a destination.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Hints {
+    schema: u8,
+    pool_version: u64,
+    samples: Vec<(String, u32, bool, u32)>,
+    excluded_relays: Vec<String>,
+    candidates: Vec<String>,
+    manual: String,
+}
+
+pub(crate) struct Report {
+    hints: Hints,
+    received: Instant,
+}
+
+const SAMPLE_TTL: u32 = 300_000;
+
+impl Report {
+    pub(crate) fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.is_empty() || raw.len() > 3072 {
+            return None;
+        }
+        let mut hints: Hints = serde_json::from_slice(raw).ok()?;
+        if hints.schema != 1 || hints.samples.len() > 16
+            || hints.candidates.len() > 16 || hints.excluded_relays.len() > 2
+            || hints.samples.iter().any(|(_, ms, ok, age)| *ms > 1500 || (*ok && *ms == 0) || *age >= SAMPLE_TTL)
+        {
+            return None;
+        }
+        if !hints.manual.is_empty() {
+            hints.manual = client_endpoint(&hints.manual)?;
+            if !hints.excluded_relays.is_empty() || !hints.samples.is_empty() {
+                return None;
+            }
+        }
+        let mut seen = HashSet::new();
+        for ids in [
+            hints.samples.iter().map(|s| &s.0).collect::<Vec<_>>(),
+            hints.candidates.iter().collect(),
+            hints.excluded_relays.iter().collect(),
+        ] {
+            seen.clear();
+            for uid in ids {
+                if !uid.is_ascii() || uid.bytes().any(|b| b.is_ascii_uppercase())
+                    || !seen.insert(node_id(uid).ok()?)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(Self { hints, received: Instant::now() })
+    }
+
+    pub(crate) fn for_peer(raw: &[u8]) -> Option<Arc<Self>> {
+        let report = Self::parse(raw)?;
+        if !report.hints.excluded_relays.is_empty() || !report.hints.candidates.is_empty() {
+            return None;
+        }
+        Some(Arc::new(report))
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        self.received.elapsed().as_millis() < u128::from(SAMPLE_TTL)
+    }
+
+    pub(crate) fn retry(&self) -> bool {
+        !self.hints.excluded_relays.is_empty()
+    }
+
+    pub(crate) fn mapped_route(&self, route: Route) -> Route {
+        match route {
+            Route::Browser { peer_ws } if !self.hints.candidates.is_empty() => Route::Mapped { peer_ws },
+            _ => route,
+        }
+    }
+
+    fn measurement(&self, version: u64, uid: &str, now: Instant) -> Option<(bool, u32, u32)> {
+        if self.hints.pool_version != version {
+            return None;
+        }
+        let (_, ms, ok, age) = self.hints.samples.iter().find(|s| s.0 == uid)?;
+        let age = u128::from(*age) + now.saturating_duration_since(self.received).as_millis();
+        (age < u128::from(SAMPLE_TTL)).then_some((*ok, *ms, age as u32))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +333,7 @@ struct Entry {
     probe: String,
     health: Health,
     // Independent smooth round-robin credits for native TCP and native WS.
-    credit: [i64; 2],
+    credit: [i64; 3],
 }
 
 struct Installed {
@@ -250,6 +343,7 @@ struct Installed {
     runtime: Option<Runtime>,
     native_next: usize,
     ws_next: usize,
+    web_next: usize,
     first_round: bool,
 }
 
@@ -262,6 +356,15 @@ impl Installed {
         match route {
             Route::Native => node.native_enabled,
             Route::NativeWs => node.native_enabled && node.native_ws_enabled,
+            Route::Mapped { peer_ws } => {
+                if let Some(ready) = self.runtime.as_ref()
+                    .filter(|r| r.valid(self.config.version, now))
+                    .and_then(|r| r.nodes[index].web_ready)
+                {
+                    return ready && (!peer_ws || node.native_ws_enabled);
+                }
+                self.eligible(index, Route::Browser { peer_ws }, now)
+            }
             Route::Browser { peer_ws } => {
                 self.config.web_node_uid.as_ref()
                     .is_some_and(|uid| uid.eq_ignore_ascii_case(&node.uid))
@@ -273,13 +376,75 @@ impl Installed {
         }
     }
 
-    fn choose(&mut self, route: Route) -> String {
+    // Rank only already admitted endpoints. Round-robin (including smooth
+    // weights) breaks ties and remains the exact fallback without samples.
+    fn rank(&self, i: usize, a: Option<&Report>, b: Option<&Report>, now: Instant) -> Option<(u8, u32)> {
+        let uid = &self.config.nodes[i].uid;
+        let address = &self.entries[i].address;
+        let mut sides = 0;
+        let mut cost = 0;
+        let mut failure = 0;
+        for report in [a, b].into_iter().flatten() {
+            let h = &report.hints;
+            if !h.manual.is_empty() && &h.manual != address {
+                return None;
+            }
+            if h.excluded_relays.contains(uid) || (!h.candidates.is_empty() && !h.candidates.contains(uid)) {
+                return None;
+            }
+            match report.measurement(self.config.version, uid, now) {
+                Some((true, ms, _)) => {
+                    sides += 1;
+                    cost += ms;
+                }
+                Some((false, _, age)) if age < 30_000 => return None,
+                Some((false, _, age)) if age < 120_000 => failure += 400,
+                _ => {}
+            }
+        }
+        if sides == 0 {
+            return Some((2, failure));
+        }
+        if sides == 1 {
+            cost *= 2;
+        }
+        if let Some(runtime) = self.runtime.as_ref().filter(|r| r.valid(self.config.version, now)) {
+            let row = &runtime.nodes[i];
+            cost += 2 * u32::from(100 - row.weight);
+            // Weight 100 also means the operator disabled load scheduling.
+            if row.weight < 100 {
+                cost += match row.load_band {
+                    LoadBand::High => 80,
+                    LoadBand::Saturated => 500,
+                    _ => 0,
+                };
+            }
+        }
+        Some((2 - sides, cost + failure))
+    }
+
+    fn select(&mut self, route: Route, a: Option<&Report>, b: Option<&Report>) -> String {
         let now = Instant::now();
+        let b = b.filter(|r| r.fresh());
+        if a.is_none() && b.is_none() {
+            return self.rotate(route, now, None);
+        }
+        let ranks: Vec<_> = (0..self.entries.len()).map(|i| {
+            if self.eligible(i, route, now) { self.rank(i, a, b, now) } else { None }
+        }).collect();
+        let Some(best) = ranks.iter().flatten().min().copied() else { return String::new() };
+        let allowed: Vec<_> = ranks.iter().map(|rank| *rank == Some(best)).collect();
+        self.rotate(route, now, Some(&allowed))
+    }
+
+    fn rotate(&mut self, route: Route, now: Instant, allowed: Option<&[bool]>) -> String {
+        let included = |i: usize| allowed.map_or(true, |mask| mask[i]);
         let (start, lane) = match route {
             Route::Native => (self.native_next, 0),
             Route::NativeWs => (self.ws_next, 1),
+            Route::Mapped { .. } => (self.web_next, 2),
             Route::Browser { .. } => {
-                return (0..self.entries.len()).find(|&i| self.eligible(i, route, now))
+                return (0..self.entries.len()).find(|&i| included(i) && self.eligible(i, route, now))
                     .map(|i| self.entries[i].address.clone()).unwrap_or_default();
             }
         };
@@ -289,7 +454,7 @@ impl Installed {
             .and_then(|r| r.weights.as_deref())
             .filter(|weights| {
                 let mut eligible = weights.iter().enumerate().filter_map(|(i, weight)| {
-                    self.eligible(i, route, now).then_some(*weight)
+                    (included(i) && self.eligible(i, route, now)).then_some(*weight)
                 });
                 eligible.next().is_some_and(|first| eligible.any(|weight| weight != first))
             });
@@ -298,7 +463,7 @@ impl Installed {
         let mut best = i64::MIN;
         for offset in 0..self.entries.len() {
             let index = (start + offset) % self.entries.len();
-            if !self.eligible(index, route, now) {
+            if !included(index) || !self.eligible(index, route, now) {
                 continue;
             }
             let Some(weights) = weighted else {
@@ -316,10 +481,10 @@ impl Installed {
         }
         let Some(index) = selected else { return String::new() };
         self.entries[index].credit[lane] -= total;
-        if route == Route::Native {
-            self.native_next = index + 1;
-        } else {
-            self.ws_next = index + 1;
+        match lane {
+            0 => self.native_next = index + 1,
+            1 => self.ws_next = index + 1,
+            _ => self.web_next = index + 1,
         }
         self.entries[index].address.clone()
     }
@@ -372,7 +537,7 @@ impl RelayPool {
                 .filter(|old| old.address == address && old.probe == probe)
                 .map(|old| old.health)
                 .unwrap_or_default();
-            entries.push(Entry { address, probe, health, credit: [0; 2] });
+            entries.push(Entry { address, probe, health, credit: [0; 3] });
         }
         *state = Some(Installed {
             config: config.clone(),
@@ -380,6 +545,7 @@ impl RelayPool {
             runtime: None,
             native_next: 0,
             ws_next: 0,
+            web_next: 0,
             first_round: true,
         });
         drop(state);
@@ -429,7 +595,21 @@ impl RelayPool {
     /// Only None permits calling the legacy selector. Some("") is a managed
     /// pool with no candidate satisfying both ends of this particular route.
     pub(crate) fn choose(&self, route: Route) -> Option<String> {
-        self.lock().as_mut().map(|pool| pool.choose(route))
+        self.select(route, None, None)
+    }
+
+    pub(crate) fn select(&self, route: Route, a: Option<&Report>, b: Option<&Report>) -> Option<String> {
+        self.lock().as_mut().map(|pool| pool.select(route, a, b))
+    }
+
+    pub(crate) fn uid(&self, route: Route, address: &str) -> Option<String> {
+        let state = self.lock();
+        let pool = state.as_ref()?;
+        let address = client_endpoint(address)?;
+        let now = Instant::now();
+        let i = pool.entries.iter().enumerate()
+            .position(|(i, e)| e.address == address && pool.eligible(i, route, now))?;
+        Some(pool.config.nodes[i].uid.clone())
     }
 
     pub(crate) fn allows(&self, route: Route, address: &str) -> bool {
@@ -608,6 +788,95 @@ mod tests {
             "schema": 1, "pool_version": config.version,
             "ttl_seconds": 30, "web_blocked": false, "nodes": nodes,
         })
+    }
+
+    #[test]
+    fn routing_hints_are_strictly_bounded_and_advisory() {
+        let uid = Uuid::from_u128(1).to_string();
+        let valid = serde_json::json!({"schema":1,"pool_version":1,"samples":[[uid,17,true,1]]});
+        assert!(Report::for_peer(valid.to_string().as_bytes()).is_some());
+        for data in [
+            serde_json::json!({"schema":2}),
+            serde_json::json!({"schema":1,"samples":[[uid,15,true,300000]]}),
+            serde_json::json!({"schema":1,"samples":[[uid,1501,true,0]]}),
+            serde_json::json!({"schema":1,"samples":[[uid,1,true,0],[uid,2,true,1]]}),
+            serde_json::json!({"schema":1,"samples":vec![(uid.clone(),1,true,0);17]}),
+            serde_json::json!({"schema":1,"candidates":["any.example"]}),
+            serde_json::json!({"schema":1,"excluded_relays":vec![uid.clone();3]}),
+            serde_json::json!({"schema":1,"manual":"0.0.0.0:21117"}),
+        ] {
+            assert!(Report::parse(data.to_string().as_bytes()).is_none());
+        }
+        assert!(Report::parse(&[b' ';3073]).is_none());
+        let retry = serde_json::json!({"schema":1,"excluded_relays":[uid]});
+        assert!(Report::for_peer(retry.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
+    fn choose_joint_then_single_and_forget_stale_measurements() {
+        let pool = RelayPool::default();
+        let cfg = config(31, 2);
+        pool.install(&cfg).unwrap();
+        pool.apply_probe(31, vec![true, true]);
+        let uid = |i: usize| cfg.nodes[i].uid.clone();
+        let report = |x, y| Report::parse(serde_json::json!({
+            "schema":1,"pool_version":31,"samples":[[uid(0),x,true,0],[uid(1),y,true,0]]
+        }).to_string().as_bytes()).unwrap();
+        let a = report(5, 30);
+        let mut b = report(100, 20);
+        let pick = |a: &Report, b: &Report| pool.select(Route::Native, Some(a), Some(b)).unwrap();
+        assert_eq!(pick(&a, &b), "relay2.example:21117");
+        b.received -= Duration::from_secs(301);
+        assert_eq!(pick(&a, &b), "relay1.example:21117");
+        let mut b = report(100, 20);
+        b.hints.pool_version = 30;
+        assert_eq!(pick(&a, &b), "relay1.example:21117");
+        b.hints.pool_version = 31;
+        b.hints.samples[1].2 = false;
+        assert_eq!(pick(&a, &b), "relay1.example:21117");
+        b.hints.samples[0].2 = false;
+        assert_eq!(pick(&a, &b), "");
+        b.hints.samples[0].3 = 40_000;
+        assert_eq!(pick(&a, &b), "relay1.example:21117");
+        let mut rt = runtime(&cfg, &[5, 100]);
+        rt["nodes"][0]["load_band"] = "saturated".into();
+        pool.install_runtime(rt).unwrap();
+        assert_eq!(pick(&a, &a), "relay2.example:21117");
+        pool.clear_runtime();
+        assert_eq!(pick(&a, &a), "relay1.example:21117");
+        pool.apply_probe(31, vec![false, true]);
+        assert_eq!(pick(&a, &a), "relay2.example:21117");
+    }
+
+    #[test]
+    fn browser_mapping_is_an_intersection_and_manual_choices_stay_in_pool() {
+        let pool = RelayPool::default();
+        let mut cfg = config(8, 2);
+        let one = &cfg.nodes[0].uid;
+        let two = &cfg.nodes[1].uid;
+        cfg.web_node_uid = Some(one.clone());
+        pool.install(&cfg).unwrap();
+        pool.apply_probe(8, vec![true, true]);
+        let mut rt = runtime(&cfg, &[100, 100]);
+        rt["nodes"][0]["web_ready"] = false.into();
+        rt["nodes"][1]["web_ready"] = true.into();
+        rt["web_blocked"] = true.into();
+        pool.install_runtime(rt).unwrap();
+        let browser = Route::Browser { peer_ws: false };
+        let map = Route::Mapped { peer_ws: false };
+        let mut report = Report::parse(serde_json::json!({
+            "schema":1, "pool_version":8, "candidates":[one,two]
+        }).to_string().as_bytes()).unwrap();
+        assert_eq!(pool.choose(browser).unwrap(), "");
+        assert_eq!(pool.select(map, Some(&report), None).unwrap(), "relay2.example:21117");
+        assert_eq!(pool.select(Route::Mapped { peer_ws: true }, Some(&report), None).unwrap(), "");
+        report.hints.excluded_relays.push(two.clone());
+        assert_eq!(pool.select(map, Some(&report), None).unwrap(), "");
+        assert_eq!(pool.select(Route::Native, Some(&report), None).unwrap(), "relay1.example:21117");
+        let pin = Report::parse(br#"{"schema":1,"manual":"RELAY2.example"}"#).unwrap();
+        assert_eq!(pool.select(Route::Native, Some(&pin), None).unwrap(), "relay2.example:21117");
+        let other = Report::parse(br#"{"schema":1,"manual":"unrelated.example"}"#).unwrap();
+        assert_eq!(pool.select(Route::Native, Some(&other), None).unwrap(), "");
     }
 
     #[test]
