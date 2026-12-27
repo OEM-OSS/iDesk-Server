@@ -286,6 +286,42 @@ async fn ipv6_comes_back_only_on_a_route() {
     assert!(resp.socket_addr_v6.is_empty());
 }
 
+#[tokio::test]
+async fn explicit_relay_skips_local_address_discovery_on_the_same_ip() {
+    // Same public IP with server-side relay preference keeps LAN discovery.
+    // With --mask, an explicit client request must use the LAN relay on both ends.
+    for (envs, expected) in [
+        (&[("ALWAYS_USE_RELAY", "Y")][..], None),
+        (&[("MASK", "127.0.0.0/8"), ("LOCAL-IP", "127.0.0.8")][..], Some("127.0.0.8")),
+    ] {
+        let hbbs = start(envs).await;
+        let id = "123456809";
+        let b = device(&hbbs, id).await;
+        for forced in [false, true] {
+            let stream = TcpStream::connect(("127.0.0.1", hbbs.port)).await.unwrap();
+            let mut a = Framed::new(stream, BytesCodec::new());
+            let mut msg = request(&hbbs, id, "1.5.0", 40000, v6("[2001:db8::5]:5000"));
+            if let Some(rendezvous_message::Union::PunchHoleRequest(r)) = msg.union.as_mut() {
+                r.force_relay = forced;
+            }
+            tcp_send(&mut a, &msg).await;
+            let forwarded = udp_recv(&b, 2000).await.unwrap();
+            if forced {
+                assert!(forwarded.has_punch_hole());
+                let punch = forwarded.punch_hole();
+                assert!(punch.force_relay);
+                if let Some(address) = expected {
+                    assert_eq!(punch.relay_server, address);
+                }
+                assert_eq!(punch.udp_port, 0);
+                assert!(punch.socket_addr_v6.is_empty());
+            } else {
+                assert!(forwarded.has_fetch_local_addr());
+            }
+        }
+    }
+}
+
 /// None of it for a controller before 1.5, one asking for a relay, a device
 /// known to run an older client, or a server forcing the relay.
 #[tokio::test]
@@ -304,13 +340,16 @@ async fn older_clients_and_forced_relay_get_a_plain_punch() {
         r.force_relay = true;
     }
     tcp_send(&mut a, &msg).await;
-    assert!(plain(udp_recv(&b, 2000).await.unwrap().punch_hole()), "force_relay");
+    let forced = udp_recv(&b, 2000).await.unwrap();
+    assert!(plain(forced.punch_hole()), "force_relay");
+    assert!(forced.punch_hole().force_relay);
 
     // The device answers once as 1.4.9: from then on it gets a plain punch.
     let mut a = controller(&hbbs).await;
     tcp_send(&mut a, &request(&hbbs, "123456803", "1.5.0", 40000, Bytes::new())).await;
     let ph = udp_recv(&b, 2000).await.unwrap().punch_hole().clone();
     assert_eq!(ph.udp_port, 40000);
+    assert!(!ph.force_relay);
     let punch = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     udp_send(&punch, hbbs.port, &hole_sent(&ph, "123456803", "1.4.9", Bytes::new())).await;
     assert!(tcp_recv(&mut a, 2000).await.unwrap().punch_hole_response().is_udp);
@@ -322,7 +361,9 @@ async fn older_clients_and_forced_relay_get_a_plain_punch() {
     let b = device(&relay, "123456804").await;
     let mut a = controller(&relay).await;
     tcp_send(&mut a, &request(&relay, "123456804", "1.5.0", 40000, v6("[2001:db8::5]:5000"))).await;
-    assert!(plain(udp_recv(&b, 2000).await.unwrap().punch_hole()), "ALWAYS_USE_RELAY");
+    let forwarded = udp_recv(&b, 2000).await.unwrap();
+    assert!(plain(forwarded.punch_hole()), "ALWAYS_USE_RELAY");
+    assert!(!forwarded.punch_hole().force_relay);
 }
 
 /// A UDP `PunchHoleSent` with no route behind it is dropped: no reply to

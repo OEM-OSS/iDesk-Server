@@ -641,6 +641,12 @@ async fn make_pair_(
     }
 }
 
+// Both the blacklist and the sustained-traffic downgrade select the second
+// limiter instead of the first. Neither may raise the per-session ceiling.
+fn session_bandwidth(single: usize, restricted: usize) -> (f64, f64) {
+    (single as f64, single.min(restricted) as f64)
+}
+
 async fn relay(
     ips: &[String; 2],
     stream: &mut impl StreamTrait,
@@ -656,9 +662,12 @@ async fn relay(
     let mut highest_s = 0;
     let mut downgrade: bool = false;
     let mut blacked = listed(&BLACKLIST, ips).await;
-    let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
+    let (sb, restricted) = session_bandwidth(
+        SINGLE_BANDWIDTH.load(Ordering::SeqCst),
+        LIMIT_SPEED.load(Ordering::SeqCst),
+    );
     let limiter = <Limiter>::new(sb);
-    let blacklist_limiter = <Limiter>::new(LIMIT_SPEED.load(Ordering::SeqCst) as _);
+    let blacklist_limiter = <Limiter>::new(restricted);
     let downgrade_threshold =
         (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
     let mut timer = interval(Duration::from_secs(3));
@@ -907,6 +916,13 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<ReadBudget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blacklisting_or_downgrading_cannot_increase_bandwidth() {
+        assert_eq!(session_bandwidth(10, 4), (10., 4.));
+        assert_eq!(session_bandwidth(10, 10), (10., 10.));
+        assert_eq!(session_bandwidth(10, 32), (10., 10.));
+    }
 
     #[test]
     fn paired_relay_bounds_complete_messages_and_keeps_raw_tcp() {

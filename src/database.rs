@@ -3,15 +3,18 @@
 // rustdesk-server, distributed under the AGPL-3.0 like the original.
 
 use async_trait::async_trait;
-use hbb_common::{log, ResultType};
+use hbb_common::{log, tokio::time::timeout, ResultType};
 use sqlx::{
     sqlite::SqliteConnectOptions, ConnectOptions, Connection, Error as SqlxError, SqliteConnection,
 };
-use std::{ops::DerefMut, str::FromStr};
+use std::{ops::DerefMut, str::FromStr, time::Duration};
 //use sqlx::postgres::PgPoolOptions;
 //use sqlx::mysql::MySqlPoolOptions;
 
 type Pool = deadpool::managed::Pool<DbPool>;
+// Bound connection queueing and SQLite lock contention separately. Never
+// cancel a dispatched write: it can still commit on SQLx's worker thread.
+const DB_WAIT: Duration = Duration::from_secs(5);
 
 pub struct DbPool {
     url: String,
@@ -23,6 +26,7 @@ impl deadpool::managed::Manager for DbPool {
     type Error = SqlxError;
     async fn create(&self) -> Result<SqliteConnection, SqlxError> {
         let mut opt = SqliteConnectOptions::from_str(&self.url)?
+            .busy_timeout(DB_WAIT)
             .log_statements(log::LevelFilter::Debug);
         // Let SQLite create the decoded file. Respect explicit open modes,
         // including mode=rw (the database must already exist).
@@ -106,13 +110,14 @@ impl Database {
     }
 
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
-        Ok(sqlx::query_as!(
+        let mut db = timeout(DB_WAIT, self.pool.get()).await??;
+        let read = sqlx::query_as!(
             Peer,
             "select guid, id, uuid, pk, user, status, info from peer where id = ?",
             id
         )
-        .fetch_optional(self.pool.get().await?.deref_mut())
-        .await?)
+        .fetch_optional(db.deref_mut());
+        Ok(timeout(DB_WAIT, read).await??)
     }
 
     pub async fn insert_peer(
@@ -131,7 +136,7 @@ impl Database {
             pk,
             info
         )
-        .execute(self.pool.get().await?.deref_mut())
+        .execute(timeout(DB_WAIT, self.pool.get()).await??.deref_mut())
         .await?;
         Ok(guid)
     }
@@ -140,7 +145,7 @@ impl Database {
     pub async fn delete_peer(&self, id: &str) -> ResultType<bool> {
         let done = sqlx::query("delete from peer where id = ?")
             .bind(id)
-            .execute(self.pool.get().await?.deref_mut())
+            .execute(timeout(DB_WAIT, self.pool.get()).await??.deref_mut())
             .await?;
         Ok(done.rows_affected() > 0)
     }
@@ -159,7 +164,7 @@ impl Database {
             info,
             guid
         )
-        .execute(self.pool.get().await?.deref_mut())
+        .execute(timeout(DB_WAIT, self.pool.get()).await??.deref_mut())
         .await?;
         Ok(())
     }

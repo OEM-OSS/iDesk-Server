@@ -685,6 +685,51 @@ async fn udp_exchange(udp: &UdpSocket, port: u16, msg: RendezvousMessage) -> Opt
 }
 
 #[tokio::test]
+async fn udp_registration_charges_the_ip_limit_once() {
+    let server = Server::start_with("127.0.0.0/8", &[], &[("MAX_REGISTER_BURST_PER_IP", "1")]).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    use register_pk_response::Result::{OK, TOO_FREQUENT};
+    for (id, expected) in [("123456781", OK), ("123456782", TOO_FREQUENT)] {
+        let msg = registration(id, id.as_bytes());
+        let reply = udp_exchange(&udp, server.port, msg).await.unwrap();
+        assert_eq!(reply.register_pk_response().result.enum_value(), Ok(expected));
+    }
+}
+
+#[tokio::test]
+async fn blocked_udp_registration_still_serves_heartbeats_and_accepts() {
+    use sqlx::Connection as _;
+    let server = Server::start().await;
+    let path = server._dir.path().join("db_v2.sqlite3");
+    let mut db = sqlx::SqliteConnection::connect(path.to_str().unwrap()).await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut db).await.unwrap();
+
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let repeat = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let request = registration("123456780", b"waiting-for-write");
+    first.send_to(&request.write_to_bytes().unwrap(), ("127.0.0.1", server.port))
+        .await.unwrap();
+    // Same-ID retries cannot queue behind the SQL write or steal its reply.
+    let busy = udp_exchange(&repeat, server.port, request).await.expect("registration busy");
+    assert_eq!(busy.register_pk_response().result.enum_value(), Ok(register_pk_response::Result::TOO_FREQUENT));
+    let mut heartbeat = RendezvousMessage::new();
+    heartbeat.set_register_peer(RegisterPeer {
+        id: "(:test_hbbs:)".into(),
+        ..Default::default()
+    });
+    let reply = udp_exchange(&repeat, server.port, heartbeat).await.expect("heartbeat reply");
+    assert!(reply.has_register_peer_response());
+    let _ws = timeout(Duration::from_secs(2), server.ws()).await.expect("WS handshake");
+
+    sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
+    let mut buf = [0; 1024];
+    let (n, _) = timeout(Duration::from_secs(3), first.recv_from(&mut buf)).await.unwrap().unwrap();
+    let reply = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
+    assert_eq!(reply.register_pk_response().result.enum_value(), Ok(register_pk_response::Result::OK));
+    assert_eq!(server.online(&["123456780"]).await, vec![128]);
+}
+
+#[tokio::test]
 async fn registration_bounds_binary_fields_before_claiming_the_id() {
     let server = Server::start().await;
     let mut ws = server.ws().await;
