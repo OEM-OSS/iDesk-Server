@@ -2,8 +2,8 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
-//! Device access policy from an iDesk console, and LAN address reports
-//! back to it.
+//! Device access policy and relay pool from an iDesk console, with LAN
+//! address and relay probe reports back to it.
 //!
 //! The console decides which devices may use this server. hbbs pulls that
 //! decision as a snapshot every few seconds and enforces it from memory, so no
@@ -17,6 +17,7 @@
 //! in the last 30 seconds.
 
 use crate::common::report::{self, Outcome};
+use crate::relay_pool::{PoolConfig, RelayPool};
 use hbb_common::{log, tokio};
 use once_cell::sync::OnceCell;
 use serde_derive::{Deserialize, Serialize};
@@ -34,6 +35,7 @@ use std::{
 /// restart with the console down still enforces it.
 const SNAPSHOT_FILE: &str = "policy_snapshot.json";
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+const MIN_RELAY_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 /// A peer counts as registered from an IP for this long. Matches REG_TIMEOUT.
 const REG_WINDOW: Duration = Duration::from_secs(30);
 /// Report an unchanged LAN address again only after this long.
@@ -74,6 +76,14 @@ pub struct Snapshot {
     /// look like every other one behind it.
     #[serde(default)]
     pub ip_match: bool,
+    // Validate routing separately: a bad pool must not block an access revocation.
+    #[serde(default, deserialize_with = "read_pool", skip_serializing)]
+    relay_pool: Option<serde_json::Value>,
+}
+
+// Only an absent field denotes a legacy console. An explicit null is invalid.
+fn read_pool<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde::Deserialize::deserialize(de).map(Some)
 }
 
 impl Snapshot {
@@ -86,6 +96,30 @@ impl Snapshot {
             "open" | "approved" => Ok(snap),
             _ => Err("missing or unknown policy mode".to_owned()),
         }
+    }
+
+    fn apply_pool(&mut self, relays: &RelayPool) -> Result<(), String> {
+        let Some(value) = self.relay_pool.take() else { return Ok(()) };
+        let config: PoolConfig = serde_json::from_value(value).map_err(|_| "malformed relay pool")?;
+        relays.install(&config)
+    }
+
+    // A legacy or rejected update must not erase an earlier managed pool
+    // (including an intentionally empty one) when hbbs next restarts offline.
+    fn with_current_pool(&self, relay_pool: Option<PoolConfig>) -> Result<Vec<u8>, String> {
+        #[derive(Serialize)]
+        struct CachedPolicy<'a> {
+            #[serde(flatten)]
+            access: &'a Snapshot,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            relay_pool: Option<PoolConfig>,
+        }
+        let cache = CachedPolicy { access: self, relay_pool };
+        let encoded = serde_json::to_vec(&cache).map_err(|_| "cannot encode policy cache")?;
+        if encoded.len() > MAX_SNAPSHOT_BYTES {
+            return Err("combined policy cache exceeds 16 MiB".to_owned());
+        }
+        Ok(encoded)
     }
 
     fn strict(&self) -> bool {
@@ -504,21 +538,24 @@ fn save_cache(dir: &Path, body: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn load_cache(path: &Path, fail_closed: bool) -> Option<Snapshot> {
+fn load_cache(path: &Path, fail_closed: bool, relays: &RelayPool) -> Option<Snapshot> {
     let mut body = Vec::new();
     std::fs::File::open(path)
         .ok()?
         .take(MAX_SNAPSHOT_BYTES as u64 + 1)
         .read_to_end(&mut body)
         .ok()?;
-    let snap = Snapshot::parse(&body).ok()?;
+    let mut snap = Snapshot::parse(&body).ok()?;
+    if let Err(err) = snap.apply_pool(relays) {
+        log::warn!("Policy: ignoring the cached relay pool: {err}");
+    }
     // When starting in strict mode the old cache may predate a change
     // from open to approved-only. Only the live console may reopen access.
     (!fail_closed || snap.strict()).then_some(snap)
 }
 
 /// Start the console link if it is configured. Call from inside the runtime.
-pub fn start() {
+pub(crate) fn start(relays: RelayPool) {
     let Some((url, secret)) = crate::common::console_link() else {
         return;
     };
@@ -532,7 +569,7 @@ pub fn start() {
         state.secret = secret.clone();
         state.fail_closed = fail_closed;
     }
-    match load_cache(Path::new(SNAPSHOT_FILE), fail_closed) {
+    match load_cache(Path::new(SNAPSHOT_FILE), fail_closed, &relays) {
         Some(snap) => {
             log::info!("Policy: using the cached snapshot until the console answers");
             install(snap, String::new(), false);
@@ -545,10 +582,10 @@ pub fn start() {
         ),
     }
     log::info!("Console link: policy every {interval}s");
-    tokio::spawn(run(url, secret, Duration::from_secs(interval)));
+    tokio::spawn(run(url, secret, Duration::from_secs(interval), relays));
 }
 
-async fn run(url: String, secret: String, every: Duration) {
+async fn run(url: String, secret: String, every: Duration, relays: RelayPool) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(format!("idesk-server/{}", crate::version::VERSION))
@@ -577,16 +614,17 @@ async fn run(url: String, secret: String, every: Duration) {
     let mut pending = None;
     let mut write_failed = false;
     loop {
-        match pull(&client, &url, &secret, every, &mut pending).await {
+        let earliest_report = tokio::time::Instant::now() + MIN_RELAY_REPORT_INTERVAL;
+        match pull(&client, &url, &secret, every, &relays, &mut pending).await {
             Ok(()) => {
                 if failing {
-                    log::info!("Console link: reachable again");
+                    log::info!("Console link: policy updates recovered");
                 }
                 failing = false;
             }
             Err(err) => {
                 if !failing {
-                    log::warn!("Console link: policy pull failed, keeping the last policy: {err}");
+                    log::warn!("Console link: policy update error: {err}");
                 }
                 failing = true;
             }
@@ -608,7 +646,15 @@ async fn run(url: String, secret: String, every: Duration) {
             }
         }
         prune_seen();
-        tokio::time::sleep(every).await;
+        // One GET at a time. Consume the coalesced notification only after
+        // the throttle expires, then read the latest version and bitmap.
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = async {
+                tokio::time::sleep_until(earliest_report).await;
+                relays.changed().await;
+            }, if every > MIN_RELAY_REPORT_INTERVAL => {}
+        }
     }
 }
 
@@ -617,6 +663,7 @@ async fn pull(
     url: &str,
     secret: &str,
     every: Duration,
+    relays: &RelayPool,
     pending: &mut Option<Vec<u8>>,
 ) -> Result<(), String> {
     let etag = STATE.read().map(|s| s.etag.clone()).unwrap_or_default();
@@ -624,7 +671,16 @@ async fn pull(
         .get(format!("{url}/api/server/policy"))
         // Diagnostic hint only. Older consoles ignore this header.
         .header("X-IDesk-Policy-Interval", every.as_secs().to_string())
+        .header("X-IDesk-Relay-Capability", "1")
         .bearer_auth(secret);
+    if let Some((version, bitmap)) = relays.status() {
+        req = req.header("X-IDesk-Relay-Applied-Version", version.to_string());
+        if !bitmap.is_empty() {
+            req = req
+                .header("X-IDesk-Relay-Probe-Version", version.to_string())
+                .header("X-IDesk-Relay-Probe-Result", bitmap);
+        }
+    }
     if !etag.is_empty() {
         req = req.header("If-None-Match", etag);
     }
@@ -653,10 +709,27 @@ async fn pull(
         }
         body.extend_from_slice(&chunk);
     }
-    let snap = Snapshot::parse(&body)?;
-    install(snap, etag, true);
-    *pending = Some(body);
-    Ok(())
+    let mut snap = Snapshot::parse(&body)?;
+    let legacy = snap.relay_pool.is_none();
+    let routing = snap.apply_pool(relays);
+    let cached = if routing.is_err() || (legacy && relays.managed()) {
+        snap.with_current_pool(relays.config())
+    } else {
+        Ok(body)
+    };
+    // Never acknowledge a rejected version with If-None-Match. The next
+    // response may fix routing without changing the access rules.
+    let accepted = routing.is_ok() && cached.is_ok();
+    install(snap, if accepted { etag } else { String::new() }, true);
+    // An older pending write would undo the access change after a restart.
+    match cached {
+        Ok(body) => *pending = Some(body),
+        Err(err) => {
+            *pending = None;
+            return Err(err);
+        }
+    }
+    routing.map_err(|err| format!("access updated, keeping the previous relay pool: {err}"))
 }
 
 #[derive(Serialize)]
@@ -675,7 +748,7 @@ async fn flush_addresses(client: &reqwest::Client, endpoint: &str, secret: &str)
         return;
     }
     let results = report::send(client, endpoint, secret, "addrs", &batch).await;
-    if results.contains(&Outcome::Retry) {
+    if results.iter().any(Outcome::retryable) {
         log::debug!("Console link: LAN address reports pending, retrying next round");
     }
     let Ok(mut reports) = REPORTS.lock() else { return };
@@ -692,17 +765,31 @@ mod tests {
     fn only_a_valid_approved_cache_can_unlock_strict_startup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SNAPSHOT_FILE);
-        assert!(load_cache(&path, true).is_none());
+        let relays = RelayPool::default();
+        assert!(load_cache(&path, true, &relays).is_none());
         for body in ["{", "{}", r#"{"mode":"other"}"#] {
             std::fs::write(&path, body).unwrap();
-            assert!(load_cache(&path, false).is_none());
-            assert!(load_cache(&path, true).is_none());
+            assert!(load_cache(&path, false, &relays).is_none());
+            assert!(load_cache(&path, true, &relays).is_none());
         }
         std::fs::write(&path, r#"{"mode":"open"}"#).unwrap();
-        assert!(load_cache(&path, false).is_some());
-        assert!(load_cache(&path, true).is_none());
+        assert!(load_cache(&path, false, &relays).is_some());
+        assert!(load_cache(&path, true, &relays).is_none());
         std::fs::write(&path, r#"{"mode":"approved","allow":["desk"]}"#).unwrap();
-        assert!(load_cache(&path, true).unwrap().approved("desk"));
+        assert!(load_cache(&path, true, &relays).unwrap().approved("desk"));
+    }
+
+    #[test]
+    fn strict_startup_preserves_managed_routing_without_reopening_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        let relays = RelayPool::default();
+        std::fs::write(
+            &path,
+            r#"{"mode":"open","relay_pool":{"schema":1,"version":3,"nodes":[]}}"#,
+        ).unwrap();
+        assert!(load_cache(&path, true, &relays).is_none());
+        assert_eq!(relays.status(), Some((3, String::new())));
     }
 
     #[test]

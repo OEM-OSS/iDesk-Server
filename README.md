@@ -111,7 +111,7 @@ WebSocket mode. Then put them behind a reverse proxy that sets
 limits and the device policy. See
 [WebSocket desktop clients](#websocket-desktop-clients).
 
-When several independent relays are configured, set `IDESK_WEB_RELAY_SERVER`
+For a legacy relay list, set `IDESK_WEB_RELAY_SERVER`
 on hbbs to the native TCP address of the hbbr behind the browser's
 `/ws/relay` endpoint (for example `relay.example.com:21117`). Keep the
 browser's Origin header on the ID proxy. With no override, the bundled
@@ -124,6 +124,43 @@ hbbr as the bridge.
 Use `idesk-utils doctor host` to check the three standard TCP ports.
 Use `idesk-utils doctor host:port` or `idesk-utils doctor [IPv6]:port`
 for a single endpoint. A missing reverse DNS record is informational.
+
+### Managed relay on a separate host
+
+Use [docker-compose.relay.yml](docker-compose.relay.yml) with a matching
+console that supports the relay node API. Create a node on that console.
+Save its one-time token in a private file outside the source tree (mode
+0600). Give each relay its own token, Compose project and persistent volume.
+Keep the ID server's private key and shared secret on the control host.
+
+```sh
+export IDESK_SERVER_TAG='<matching release>'
+export IDESK_NODE_URL='https://desk.example.com'
+export IDESK_NODE_UID='<node UUID>'
+export IDESK_NODE_TOKEN_FILE='/etc/idesk/node_token'
+export IDESK_RELAY_PUBLIC_PORT=32117
+docker compose -f docker-compose.relay.yml run --rm relay idesk-utils check-config hbbr
+docker compose -f docker-compose.relay.yml up -d
+```
+
+Advertise the public hostname and port (32117 above) in the console.
+The example listens on 0.0.0.0:21117 inside the container. For browser
+access proxy the node's WSS URL to port 21119 on **that same process**.
+Only literal 127.0.0.1 and [::1] can use HTTP for a local console.
+After rotating a token, replace the private file and recreate the container
+so the read-only bind mount sees the new file. Preserve the volume on restart.
+
+`idesk-utils check-config hbbr` checks node settings without reading a legacy
+`.env` or registering. `check-config hbbs` checks the ID service as before.
+The relay waits for a validated public key and configuration before listening.
+During console outages it can restart from its matching local snapshot.
+Disabling a node or revoking its credentials blocks new pairs while existing
+sessions drain. Node reports go to `/api/relay-node/relay-sessions`.
+
+Once hbbs accepts a managed `relay_pool` from `/api/server/policy`, that pool
+controls routing, including an explicit empty list. Leave the client relay
+override blank. New nodes must pass a TCP probe. Removing a node takes effect
+on policy application, while network failures require two consecutive misses.
 
 ### Standalone systemd service account
 
@@ -196,7 +233,7 @@ For sites with many devices behind one address, review
 
 The all-in-one image connects the embedded services to the console. For a
 standalone deployment, set the URL and shared secret on `idesk-hbbs` for
-device policy and on `idesk-hbbr` for relay session reports. Omit both
+device policy and on legacy `idesk-hbbr` for relay session reports. Omit both
 settings to disable the link. Supplying only one prevents startup.
 
 | Variable | Meaning |

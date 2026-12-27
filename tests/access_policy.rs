@@ -32,7 +32,7 @@ use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 // One port per test: each starts its own hbbs, which also claims port-1
@@ -51,12 +51,16 @@ const PORT_EMPTY_CONFIG: i32 = 31356;
 const PORT_STRICT: i32 = 31366;
 const PORT_RETRY: i32 = 31376;
 const PORT_COLD: i32 = 31386;
+const PORT_POOL: i32 = 31406;
+const PORT_PROBES: i32 = 31416;
+const PORT_ROTATION: i32 = 31426;
 
 const SECRET: &str = "test-link-secret";
 
 const DENY_UNAPPROVED: &str = "This device is not approved on this server";
 const DENY_INCOMING_ONLY: &str = "This device is set to incoming only";
 const DENY_TARGET: &str = "The remote device is not approved on this server.";
+const NO_RELAY: &str = "No relay server is available";
 
 // ---- a fake console ---------------------------------------------------------
 
@@ -65,7 +69,7 @@ struct Console {
     body: String,
     version: u32,
     fail: bool,
-    pulls: usize,
+    pulls: Vec<(Instant, HeaderMap)>,
     not_modified: usize,
     reports: Vec<serde_json::Value>,
 }
@@ -79,7 +83,7 @@ fn authorized(headers: &HeaderMap) -> bool {
             == Some(concat!("idesk-server/", env!("CARGO_PKG_VERSION")))
 }
 
-async fn policy(Extension(st): Extension<Shared>, headers: HeaderMap) -> (StatusCode, HeaderMap, String) {
+async fn policy(Extension(st): Extension<Shared>, mut headers: HeaderMap) -> (StatusCode, HeaderMap, String) {
     let mut c = st.lock().unwrap();
     let mut out = HeaderMap::new();
     if !authorized(&headers) {
@@ -88,10 +92,12 @@ async fn policy(Extension(st): Extension<Shared>, headers: HeaderMap) -> (Status
     if c.fail {
         return (StatusCode::INTERNAL_SERVER_ERROR, out, String::new());
     }
-    c.pulls += 1;
     let etag = format!("\"v{}\"", c.version);
     out.insert("etag", HeaderValue::from_str(&etag).unwrap());
-    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+    let unchanged = headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str());
+    headers.remove("authorization");
+    c.pulls.push((Instant::now(), headers));
+    if unchanged {
         c.not_modified += 1;
         return (StatusCode::NOT_MODIFIED, out, String::new());
     }
@@ -111,6 +117,19 @@ fn set_policy(st: &Shared, body: serde_json::Value) {
     let mut c = st.lock().unwrap();
     c.body = body.to_string();
     c.version += 1;
+}
+
+async fn wait_pull(st: &Shared, index: usize) -> (Instant, HeaderMap) {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(request) = st.lock().unwrap().pulls.get(index).cloned() {
+                return request;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing policy request {index}"))
 }
 
 /// Start a fake console on a free port. Returns its URL and its state.
@@ -315,12 +334,17 @@ async fn reply(conn: &mut Conn, ms: u64) -> Option<RendezvousMessage> {
 }
 
 async fn punch(port: i32, key: &str, target: &str, token: &str) -> Conn {
+    punch_with_mode(port, key, target, token, false).await
+}
+
+async fn punch_with_mode(port: i32, key: &str, target: &str, token: &str, force_relay: bool) -> Conn {
     let mut conn = connect(port).await;
     let mut msg = RendezvousMessage::new();
     msg.set_punch_hole_request(PunchHoleRequest {
         id: target.to_owned(),
         token: token.to_owned(),
         licence_key: key.to_owned(),
+        force_relay,
         version: "1.4.3".to_owned(),
         ..Default::default()
     });
@@ -329,12 +353,17 @@ async fn punch(port: i32, key: &str, target: &str, token: &str) -> Conn {
 }
 
 async fn request_relay(port: i32, target: &str, token: &str) -> Conn {
+    request_relay_at(port, target, token, "").await
+}
+
+async fn request_relay_at(port: i32, target: &str, token: &str, address: &str) -> Conn {
     let mut conn = connect(port).await;
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
         id: target.to_owned(),
         uuid: "5c8a1d9e-relay-test".to_owned(),
         token: token.to_owned(),
+        relay_server: address.to_owned(),
         ..Default::default()
     });
     send(&mut conn, msg).await;
@@ -823,6 +852,217 @@ async fn console_outage_keeps_the_last_policy() {
     let target = Peer::register(PORT_OUTAGE, "out-target").await;
     let mut conn = punch(PORT_OUTAGE, &key, &target.id, "").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+}
+
+#[tokio::test]
+async fn managed_empty_pool_survives_bad_and_legacy_updates_and_an_offline_restart() {
+    let (url, console) = start_console(serde_json::json!({"mode": "open"}));
+    let dir = tempfile::tempdir().unwrap();
+    let cache = || -> serde_json::Value {
+        let bytes = std::fs::read(dir.path().join("policy_snapshot.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let legacy = [("RELAY_SERVERS", "old.example.org:21117")];
+    let (hbbs, _) = spawn_hbbs_env(dir.path(), PORT_POOL, Some(&url), &legacy);
+    wait_policy(PORT_POOL, "mode=open").await;
+    assert_eq!(admin(PORT_POOL, "rs").await.trim(), "old.example.org:21117");
+
+    set_policy(&console, serde_json::json!({
+        "mode": "approved", "allow": ["desk"],
+        "relay_pool": {"schema": 1, "version": 17, "nodes": []}
+    }));
+    wait_policy(PORT_POOL, "mode=approved allow=1").await;
+    assert!(admin(PORT_POOL, "rs").await.trim().is_empty());
+
+    // A broken pool must neither restore old.example.org nor block revocation.
+    set_policy(&console, serde_json::json!({"mode": "approved", "relay_pool": null}));
+    wait_policy(PORT_POOL, "mode=approved allow=0").await;
+    let next = console.lock().unwrap().pulls.len();
+    let (_, retry) = wait_pull(&console, next).await;
+    assert!(!retry.contains_key("if-none-match"));
+    assert_eq!(retry["x-idesk-relay-applied-version"], "17");
+    assert!(!retry.contains_key("x-idesk-relay-probe-result"));
+    let revoked = cache();
+    assert_eq!(revoked["allow"], serde_json::json!([]));
+    assert_eq!(revoked["relay_pool"]["version"], 17);
+
+    set_policy(&console, serde_json::json!({"mode": "open", "incoming_only": ["desk"]}));
+    wait_policy(PORT_POOL, "mode=open allow=0 incoming_only=1").await;
+    let next = console.lock().unwrap().pulls.len();
+    let (_, legacy_ack) = wait_pull(&console, next).await;
+    assert!(legacy_ack.contains_key("if-none-match"));
+    assert_eq!(legacy_ack["x-idesk-relay-applied-version"], "17");
+    let retained = cache();
+    assert_eq!(retained["relay_pool"]["version"], 17);
+    assert_eq!(retained["relay_pool"]["nodes"], serde_json::json!([]));
+    assert_eq!(retained["incoming_only"], serde_json::json!(["desk"]));
+
+    console.lock().unwrap().fail = true;
+    drop(hbbs);
+    let (_hbbs, _) = spawn_hbbs_env(dir.path(), PORT_POOL, Some(&url), &legacy);
+    wait_policy(PORT_POOL, "mode=open allow=0 incoming_only=1").await;
+    assert!(admin(PORT_POOL, "rs").await.trim().is_empty());
+}
+
+#[tokio::test]
+async fn probes_wake_a_slow_policy_poll_and_report_the_full_ordered_bitmap() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let web = "8e29806d-5c03-4656-b8bd-20752d3ca214";
+    let (url, console) = start_console(serde_json::json!({
+        "mode": "open",
+        "relay_pool": {
+            "schema": 1, "version": 13, "web_node_uid": web,
+            "nodes": [
+                {
+                    "uid": web, "group": "default", "host": "web.example.org", "port": 21117,
+                    "native_enabled": false, "native_ws_enabled": false,
+                    "probe_host": "127.0.0.2", "probe_port": port
+                },
+                {
+                    "uid": "7f68babe-bc20-4c06-b14a-adc658854355", "group": "default",
+                    "host": "tcp.example.org", "port": 32117,
+                    "native_enabled": true, "native_ws_enabled": false,
+                    "probe_host": "127.0.0.1", "probe_port": port
+                }
+            ]
+        }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let (_hbbs, _) = spawn_hbbs_env(dir.path(), PORT_PROBES, None, &[
+        ("IDESK_CONSOLE_URL", &url),
+        ("IDESK_SERVER_SECRET", SECRET),
+        ("IDESK_POLICY_INTERVAL", "300"),
+    ]);
+    let (_, initial) = wait_pull(&console, 0).await;
+    assert_eq!(initial["x-idesk-relay-capability"], "1");
+    assert_eq!(initial["x-idesk-policy-interval"], "300");
+    assert!(!initial.contains_key("x-idesk-relay-applied-version"));
+
+    // The first node is web-only and unreachable. It still occupies bit 0.
+    let (_, first) = wait_pull(&console, 1).await;
+    assert_eq!(first["x-idesk-relay-applied-version"], "13");
+    assert_eq!(first["x-idesk-relay-probe-version"], "13");
+    assert_eq!(first["x-idesk-relay-probe-result"], "01");
+    assert_eq!(console.lock().unwrap().not_modified, 1);
+    assert_eq!(admin(PORT_PROBES, "rs").await.trim(), "tcp.example.org:32117");
+
+    // A change in reachability wakes the same GET. Its response publishes
+    // an empty pool, which in turn needs a prompt, throttled acknowledgement.
+    set_policy(&console, serde_json::json!({
+        "mode": "open", "relay_pool": {"schema": 1, "version": 14, "nodes": []}
+    }));
+    drop(listener);
+    let (changed_at, failed) = wait_pull(&console, 2).await;
+    assert_eq!(failed["x-idesk-relay-probe-version"], "13");
+    assert_eq!(failed["x-idesk-relay-probe-result"], "00");
+    let (ack_at, empty) = wait_pull(&console, 3).await;
+    // Timestamps are sampled on receipt, allowing some loopback scheduling jitter.
+    assert!(ack_at.duration_since(changed_at) >= Duration::from_millis(2800));
+    assert_eq!(empty["x-idesk-relay-applied-version"], "14");
+    assert!(!empty.contains_key("x-idesk-relay-probe-version"));
+    assert!(!empty.contains_key("x-idesk-relay-probe-result"));
+}
+
+async fn wait_for_relays(port: i32, expected: &str) {
+    for _ in 0..100 {
+        if admin(port, "rs").await.trim() == expected {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("expected active relays {expected:?}");
+}
+
+/// A device opens a separate signalling connection to answer hbbs.
+async fn relay_round_trip(port: i32, controller: &mut Conn, answer: RelayResponse) -> RelayResponse {
+    let mut responder = connect(port).await;
+    let mut message = RendezvousMessage::new();
+    message.set_relay_response(answer);
+    send(&mut responder, message).await;
+    match reply(controller, 3000).await.and_then(|message| message.union) {
+        Some(rendezvous_message::Union::RelayResponse(response)) => response,
+        other => panic!("expected a relay response, got {other:?}"),
+    }
+}
+
+async fn assert_forced_relay(port: i32, key: &str, target: &Peer, expected: &str) {
+    let mut controller = punch_with_mode(port, key, &target.id, "", true).await;
+    let message = target.forwarded(3000).await.expect("forced punch reaches the device");
+    assert!(message.has_punch_hole());
+    let punch = message.punch_hole();
+    assert!(punch.force_relay);
+    assert_eq!(punch.relay_server, expected);
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let mut answer = RelayResponse {
+        socket_addr: punch.socket_addr.clone(),
+        relay_server: punch.relay_server.clone(),
+        uuid: uuid.clone(),
+        version: "1.5.5".to_owned(),
+        ..Default::default()
+    };
+    answer.set_id(target.id.clone());
+    let received = relay_round_trip(port, &mut controller, answer).await;
+    assert!(received.refuse_reason.is_empty());
+    assert_eq!(received.relay_server, expected);
+    assert_eq!(received.uuid, uuid);
+}
+
+#[tokio::test]
+async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() {
+    // Keep both listeners reachable even after administrative removal.
+    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let node = |uid: &str, listener: &std::net::TcpListener| serde_json::json!({
+        "uid": uid, "host": "127.0.0.1", "port": listener.local_addr().unwrap().port(),
+        "group": "default", "native_enabled": true, "native_ws_enabled": false
+    });
+    let node_b = node("b1d11341-d938-4598-88d3-157aeac83fd4", &b);
+    let node_c = node("c48f7056-26e3-42fb-8696-271a8c6bc7d7", &c);
+    let addr_b = b.local_addr().unwrap().to_string();
+    let addr_c = c.local_addr().unwrap().to_string();
+    let (url, console) = start_console(serde_json::json!({
+        "mode": "open", "relay_pool": {"schema": 1, "version": 1, "nodes": [node_b, node_c]}
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let port = PORT_ROTATION;
+    let (_hbbs, key) = spawn_hbbs_env(
+        dir.path(), port, Some(&url), &[("MASK", "127.0.0.0/8"), ("LOCAL_IP", "127.0.0.9")],
+    );
+    wait_for_relays(port, &format!("{addr_b}\n{addr_c}")).await;
+    let target = Peer::register(port, "pool-target").await;
+    for address in [&addr_b, &addr_c, &addr_b] {
+        assert_forced_relay(port, &key, &target, address).await;
+    }
+
+    // An explicit RequestRelay already names its relay and UUID. The real
+    // device acknowledges it without echoing either field.
+    let mut controller = request_relay_at(port, &target.id, "", &addr_b).await;
+    let message = target.forwarded(3000).await.expect("relay request reaches the device");
+    assert!(message.has_request_relay());
+    let request = message.request_relay();
+    assert_eq!(request.relay_server, addr_b);
+    assert_eq!(request.uuid, "5c8a1d9e-relay-test");
+    let ack = RelayResponse { socket_addr: request.socket_addr.clone(), ..Default::default() };
+    let received = relay_round_trip(port, &mut controller, ack).await;
+    assert!(received.refuse_reason.is_empty() && received.uuid.is_empty() && received.relay_server.is_empty());
+
+    set_policy(&console, serde_json::json!({
+        "mode": "open", "relay_pool": {"schema": 1, "version": 2, "nodes": [node_c]}
+    }));
+    wait_for_relays(port, &addr_c).await;
+    let mut removed = request_relay_at(port, &target.id, "", &addr_b).await;
+    assert_relay_refused(&mut removed, NO_RELAY).await;
+    assert_forced_relay(port, &key, &target, &addr_c).await;
+
+    set_policy(&console, serde_json::json!({
+        "mode": "open", "relay_pool": {"schema": 1, "version": 3, "nodes": []}
+    }));
+    wait_for_relays(port, "").await;
+    let mut forced = punch_with_mode(port, &key, &target.id, "", true).await;
+    assert_refused(&mut forced, NO_RELAY, punch_hole_response::Failure::OFFLINE).await;
+    let mut direct = punch(port, &key, &target.id, "").await;
+    assert!(assert_forwarded(&mut direct, &target).await.relay_server.is_empty());
 }
 
 /// The LAN address a peer gives when asked for its local address reaches the

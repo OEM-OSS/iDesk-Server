@@ -18,7 +18,14 @@ pub(crate) enum Outcome {
     Sent,
     Unregistered,
     Rejected,
+    Denied,
     Retry,
+}
+
+impl Outcome {
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(self, Self::Retry | Self::Denied)
+    }
 }
 
 pub(crate) async fn send<T: serde::Serialize + Sync>(
@@ -83,6 +90,12 @@ where
                         }
                     }
                 }
+                Some((StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _)) => {
+                    // Preserve the rows for retry, but let the caller revoke
+                    // admission immediately without waiting for another poll.
+                    outcomes[range].fill(Outcome::Denied);
+                    return outcomes;
+                }
                 Some((StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _)) => {
                     if range.len() == 1 {
                         outcomes[range.start] = Outcome::Rejected;
@@ -146,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_preserves_failed_and_unattempted_rows_only() {
-        for error in [None, Some(StatusCode::UNAUTHORIZED), Some(StatusCode::TOO_MANY_REQUESTS),
+        for error in [None, Some(StatusCode::TOO_MANY_REQUESTS),
             Some(StatusCode::SERVICE_UNAVAILABLE)] {
             let results = deliver(1001, |range| {
                 ready((if range.start == 0 { Some(StatusCode::OK) } else { error }).map(|s| (s, vec![])))
@@ -154,6 +167,19 @@ mod tests {
             .await;
             assert_eq!(&results[..500], &[Outcome::Sent; 500]);
             assert_eq!(&results[500..], &[Outcome::Retry; 501]);
+        }
+    }
+
+    #[tokio::test]
+    async fn denial_stops_the_batch_and_preserves_unsent_rows() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let results = deliver(1001, |range| {
+                ready(Some((if range.start == 0 { StatusCode::OK } else { status }, vec![])))
+            }).await;
+            assert_eq!(&results[..500], &[Outcome::Sent; 500]);
+            assert_eq!(&results[500..1000], &[Outcome::Denied; 500]);
+            assert_eq!(results[1000], Outcome::Retry);
+            assert!(results[500..].iter().all(Outcome::retryable));
         }
     }
 

@@ -11,8 +11,8 @@
 //! the device's own record of the connection.
 //!
 //! Reports are queued and sent in batches every few seconds, so relaying never
-//! waits on HTTP. Nothing here runs unless both `IDESK_CONSOLE_URL` and
-//! `IDESK_SERVER_SECRET` are set.
+//! waits on HTTP. Managed nodes use their own identity and endpoint. Legacy
+//! relays keep using the console link.
 
 use crate::common::report::{self, Outcome};
 use hbb_common::{log, tokio};
@@ -67,7 +67,17 @@ pub fn start() {
     };
     ON.store(true, Ordering::SeqCst);
     log::info!("Console link: relay sessions reported every {}s", EVERY.as_secs());
-    tokio::spawn(run(url, secret));
+    tokio::spawn(run(url, secret, None, || {}));
+}
+
+pub fn start_node(
+    url: String,
+    token: String,
+    instance_uid: String,
+    on_denied: impl Fn() + Send + Sync + 'static,
+) {
+    ON.store(true, Ordering::SeqCst);
+    tokio::spawn(run(url, token, Some(instance_uid), on_denied));
 }
 
 /// A pair just formed. Whichever side named a device is the controller: the
@@ -125,19 +135,43 @@ fn queue(session: Session) {
     pending.push(session);
 }
 
-async fn run(url: String, secret: String) {
-    let client = match reqwest::Client::builder()
+async fn run(
+    url: String,
+    secret: String,
+    instance_uid: Option<String>,
+    on_denied: impl Fn() + Send + Sync,
+) {
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent(format!("idesk-server/{}", crate::version::VERSION))
-        .build()
-    {
+        .user_agent(format!("idesk-server/{}", crate::version::VERSION));
+    let (endpoint, builder) = if let Some(uid) = instance_uid {
+        use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
+        let endpoint = format!("{url}/api/relay-node/relay-sessions");
+        let Ok(instance) = HeaderValue::from_str(&uid) else {
+            log::error!("Relay node: invalid instance header");
+            return;
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-idesk-instance", instance);
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        builder = builder.default_headers(headers).redirect(reqwest::redirect::Policy::none());
+        if endpoint.starts_with("http://") {
+            // The only permitted plaintext destinations are literal loopback
+            // addresses. Never forward these requests through an HTTP proxy.
+            builder = builder.no_proxy();
+        }
+        (endpoint, builder)
+    } else {
+        let endpoint = format!("{url}/api/server/relay-sessions");
+        (endpoint, builder)
+    };
+    let client = match builder.build() {
         Ok(c) => c,
         Err(err) => {
             log::error!("Console link: no HTTP client: {err}");
             return;
         }
     };
-    let endpoint = format!("{url}/api/server/relay-sessions");
     let mut failing = false;
     loop {
         tokio::time::sleep(EVERY).await;
@@ -149,10 +183,13 @@ async fn run(url: String, secret: String) {
             continue;
         }
         let results = report::send(&client, &endpoint, &secret, "sessions", &batch).await;
+        if results.contains(&Outcome::Denied) {
+            on_denied();
+        }
         let mut kept: Vec<_> = batch
             .into_iter()
             .zip(results)
-            .filter_map(|(row, result)| (result == Outcome::Retry).then_some(row))
+            .filter_map(|(row, result)| result.retryable().then_some(row))
             .collect();
         if kept.is_empty() {
             if failing {

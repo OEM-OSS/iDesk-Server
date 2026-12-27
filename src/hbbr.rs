@@ -1,5 +1,6 @@
 use clap::App;
 mod common;
+mod relay_node;
 mod relay_report;
 mod relay_server;
 use flexi_logger::*;
@@ -43,8 +44,15 @@ fn main() -> ResultType<()> {
         .about("iDesk Server — relay service")
         .args_from_usage(&args)
         .get_matches();
-    common::load_config(None)?;
-    common::check_key_override(matches.value_of("key"))?;
+    let node = if common::node_configured() {
+        // The relay's working directory may once have belonged to hbbs.
+        // Never import its .env, shared console secret, or identity.
+        Some(relay_node::config::Settings::from_env()?)
+    } else {
+        common::load_config(None)?;
+        common::check_key_override(matches.value_of("key"))?;
+        None
+    };
     if let Some(proxies) = matches.value_of("trusted-proxies") {
         common::set_arg("TRUSTED-PROXIES", proxies);
     }
@@ -59,7 +67,7 @@ fn main() -> ResultType<()> {
         .value_of("key")
         .map(str::to_owned)
         .unwrap_or_else(|| common::get_arg("KEY"));
-    start_with_bind(bind_addr, &port.to_string(), &key)?;
+    start_with_bind(bind_addr, &port.to_string(), &key, node)?;
     Ok(())
 }
 

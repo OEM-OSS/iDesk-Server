@@ -1,5 +1,6 @@
 use dns_lookup::{lookup_addr, lookup_host};
 use hbb_common::{bail, ResultType};
+use idesk_server::common;
 use sodiumoxide::crypto::sign;
 use std::{
     env,
@@ -7,12 +8,43 @@ use std::{
     process, str,
 };
 
+// Share validation with hbbr without starting its runtime, reading its
+// snapshot or creating an instance identity.
+#[allow(dead_code)]
+#[path = "relay_node/config.rs"]
+mod node_config;
+
+fn check_config(args: &[String]) -> ResultType<()> {
+    let managed = matches!(env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1"));
+    let node = match args {
+        [] => !managed && common::node_configured(),
+        [role] if role == "hbbs" => false,
+        [role] if role == "hbbr" => true,
+        _ => bail!("Expected check-config [hbbs|hbbr]"),
+    };
+    if node {
+        node_config::Settings::from_env()?;
+        common::parse_bind_address(&common::get_arg("BIND"))?;
+        if let Some(port) = common::get_arg_opt("PORT") {
+            if !(1..=65532).contains(&port.parse::<i32>()?) {
+                bail!("Shared PORT must be in 1..=65532 for the relay");
+            }
+        }
+        return Ok(());
+    }
+    common::load_config(None)?;
+    if managed {
+        common::check_key_override(Some("_"))?;
+    }
+    Ok(())
+}
+
 fn print_help() {
     println!(
         "Usage:
     idesk-utils [command]\n
 Available Commands:
-    check-config                                 Check the server environment and working-directory .env
+    check-config [hbbs|hbbr]                     Check server .env or managed relay environment
     genkeypair                                   Generate a new keypair
     validatekeypair [public key] [secret key]    Validate an existing keypair
     doctor host[:port]                           Check default TCP ports or one explicit endpoint"
@@ -172,13 +204,7 @@ fn main() {
     let command = args[1].to_lowercase();
     match command.as_str() {
         "check-config" => {
-            let check = idesk_server::common::load_config(None).and_then(|()| {
-                if matches!(env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1")) {
-                    idesk_server::common::check_key_override(Some("_"))?;
-                }
-                Ok(())
-            });
-            if let Err(err) = check {
+            if let Err(err) = check_config(&args[2..]) {
                 eprintln!("Server configuration error: {err}");
                 process::exit(1);
             }

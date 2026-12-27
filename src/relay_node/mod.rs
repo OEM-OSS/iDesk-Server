@@ -1,0 +1,134 @@
+//! Managed relay lifecycle. Legacy hbbr never enters this module.
+pub(crate) mod config;
+mod snapshot;
+mod sync;
+
+use crate::relay_server::RelayControl;
+use config::{fingerprint, Listen, Settings};
+use hbb_common::{log, tokio, ResultType};
+use snapshot::Snapshot;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+struct Current {
+    saved: Option<Snapshot>,
+    // A report can revoke the token while a configuration GET is in flight.
+    // A reply from before that rejection may never reopen the gate.
+    denied_generation: u64,
+}
+
+pub(crate) struct Node {
+    settings: Settings,
+    instance: String,
+    listen: Listen,
+    pinned: Option<String>,
+    current: Mutex<Current>,
+    control: Arc<RelayControl>,
+}
+
+impl Node {
+    pub(crate) fn prepare(
+        settings: Settings,
+        bind: Option<IpAddr>,
+        port: u16,
+        key: &str,
+        control: Arc<RelayControl>,
+    ) -> ResultType<Arc<Self>> {
+        let mut pinned = if key.is_empty() { None } else { Some(fingerprint(key)?) };
+        let instance = snapshot::instance_uid(&settings.dir)?;
+        let listen = Listen {
+            host: Some(bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            port,
+        };
+        let saved = match Snapshot::load(&settings, &instance) {
+            Ok(Some(mut saved)) if pinned.as_ref().map_or(true, |pin| pin == &saved.key_fingerprint) => {
+                pinned = Some(saved.key_fingerprint.clone());
+                if !listen.matches(&saved.config.listen) {
+                    log::warn!("Relay node: saved listener does not match this deployment");
+                    saved.revoked = true;
+                }
+                Some(saved)
+            }
+            Ok(None) => None,
+            _ => {
+                log::warn!("Relay node: unusable snapshot, waiting for online registration");
+                None
+            }
+        };
+        Ok(Arc::new(Self {
+            settings,
+            instance,
+            listen,
+            pinned,
+            current: Mutex::new(Current { saved, denied_generation: 0 }),
+            control,
+        }))
+    }
+
+    fn state(&self) -> MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn deny(&self) {
+        let mut current = self.state();
+        self.control.pause();
+        current.denied_generation += 1;
+        if let Some(saved) = current.saved.as_mut() {
+            saved.revoked = true;
+            if saved.save(&self.settings.dir).is_err() {
+                self.discard_stale();
+            }
+        }
+        log::warn!("Relay node: access denied, new pairs paused");
+    }
+
+    fn discard_stale(&self) {
+        if snapshot::invalidate(&self.settings.dir).is_err() {
+            log::error!("Relay node: cannot invalidate previous snapshot, check storage before restart");
+        } else {
+            log::warn!("Relay node: invalidated previous snapshot after failed save");
+        }
+    }
+
+    /// Run before binding any socket. The first applied-version acknowledgement
+    /// is sent by start() only once both listeners are ready.
+    pub(crate) async fn initialize(self: &Arc<Self>) -> ResultType<sync::Sync> {
+        let mut sync = sync::Sync::new(self.clone())?;
+        {
+            let state = self.state();
+            if let Some(saved) = state.saved.as_ref().filter(|s| !s.revoked) {
+                self.control.apply(&saved.config);
+                log::info!("Relay node: restored configuration version {}", saved.config.config_version);
+                return Ok(sync);
+            }
+        }
+        log::info!("Relay node: waiting for an authenticated configuration before listening");
+        sync.register_until_ready().await;
+        Ok(sync)
+    }
+
+    pub(crate) fn public_key(&self) -> ResultType<String> {
+        use hbb_common::anyhow::Context;
+        self.state().saved.as_ref().filter(|s| !s.revoked)
+            .map(|s| s.config.public_key.clone())
+            .context("Relay node has no validated service identity")
+    }
+
+    pub(crate) fn start(self: Arc<Self>, sync: sync::Sync) {
+        crate::relay_report::start_node(
+            self.settings.url.clone(),
+            self.settings.token.clone(),
+            self.instance.clone(),
+            move || self.deny(),
+        );
+        tokio::spawn(sync.run());
+    }
+}
+
+impl Listen {
+    fn matches(&self, requested: &Self) -> bool {
+        self.port == requested.port && (requested.host.is_none() || requested.host == self.host)
+    }
+}

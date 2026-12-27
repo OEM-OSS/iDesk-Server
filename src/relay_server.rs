@@ -6,6 +6,10 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
+use crate::relay_node::{
+    config::{Config, Settings},
+    Node,
+};
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
@@ -34,7 +38,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::Arc,
     time::Instant,
 };
@@ -63,9 +67,18 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 struct Waiters {
     by_uuid: HashMap<String, Waiting>,
     by_ip: HashMap<IpAddr, usize>,
+    generation: usize,
 }
 
 impl Waiters {
+    fn discard_previous_generation(&mut self, generation: usize) {
+        if self.generation != generation {
+            self.by_uuid.clear();
+            self.by_ip.clear();
+            self.generation = generation;
+        }
+    }
+
     fn insert(&mut self, uuid: String, waiting: Waiting) -> bool {
         let ip = crate::common::norm_ip(waiting.addr.ip());
         if self.by_uuid.len() >= MAX_WAITING
@@ -121,6 +134,91 @@ static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in m
 static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
 static TOTAL_BANDWIDTH: AtomicUsize = AtomicUsize::new(1024 * 1024 * 1024); // in bit/s
 static SINGLE_BANDWIDTH: AtomicUsize = AtomicUsize::new(128 * 1024 * 1024); // in bit/s
+
+/// One limiter for the process, including sessions started before a hot
+/// update and sessions accepted after a listener is recreated.
+pub(crate) struct RelayControl {
+    limiter: Limiter,
+    accept_new_pairs: AtomicBool,
+    generation: AtomicUsize,
+    managed: bool,
+    rates: std::sync::RwLock<Option<SessionRates>>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionRates {
+    single: usize,
+    restricted: usize,
+    threshold: usize,
+    // The legacy console allows the time threshold to change mid-session.
+    after_ms: Option<usize>,
+}
+
+impl SessionRates {
+    fn legacy() -> Self {
+        Self {
+            single: SINGLE_BANDWIDTH.load(Ordering::SeqCst),
+            restricted: LIMIT_SPEED.load(Ordering::SeqCst),
+            threshold: DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst),
+            after_ms: None,
+        }
+    }
+}
+
+impl RelayControl {
+    pub(crate) fn new(managed: bool) -> Self {
+        Self {
+            limiter: Limiter::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _),
+            accept_new_pairs: AtomicBool::new(!managed),
+            generation: AtomicUsize::new(0),
+            managed,
+            rates: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub(crate) fn pause(&self) {
+        if self.accept_new_pairs.swap(false, Ordering::SeqCst) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn apply(&self, config: &Config) {
+        let limits = config.limits;
+        let total = limits.total * 1024 * 1024;
+        let after = if limits.slow_down { limits.slow_after * 60_000 } else { usize::MAX };
+        let rates = SessionRates {
+            single: limits.single * 1024 * 1024,
+            restricted: limits.slow_to * 1024 * 1024,
+            threshold: limits.slow_above,
+            after_ms: Some(after),
+        };
+        if !config.enabled {
+            self.pause();
+        }
+        self.limiter.set_speed_limit(total as _);
+        // Keep the original loopback diagnostics readable. Sessions take a
+        // single coherent copy of the rates, never a mixture of two versions.
+        TOTAL_BANDWIDTH.store(total, Ordering::SeqCst);
+        SINGLE_BANDWIDTH.store(rates.single, Ordering::SeqCst);
+        LIMIT_SPEED.store(rates.restricted, Ordering::SeqCst);
+        DOWNGRADE_THRESHOLD_100.store(rates.threshold, Ordering::SeqCst);
+        DOWNGRADE_START_CHECK.store(after, Ordering::SeqCst);
+        *self.rates.write().unwrap_or_else(|e| e.into_inner()) = Some(rates);
+        self.accept_new_pairs.store(config.enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn accepts(&self, generation: usize) -> bool {
+        self.accept_new_pairs.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == generation
+    }
+}
+
+struct Handshake {
+    control: Arc<RelayControl>,
+    generation: usize,
+    permit: OwnedSemaphorePermit,
+}
+
 const BLACKLIST_FILE: &str = "blacklist.txt";
 /// A write to one side that takes longer than this ends the session: that side
 /// has stopped reading, and waiting would keep the pair open forever.
@@ -157,10 +255,29 @@ pub async fn start_with_bind(
     bind_addr: Option<IpAddr>,
     port: &str,
     key: &str,
+    settings: Option<Settings>,
 ) -> ResultType<()> {
     let port: u16 = port.parse()?;
     crate::common::validate_port(i32::from(port), 1)?;
-    let key = get_server_sk(key)?;
+    if settings.is_none() {
+        check_params();
+    }
+    let control = Arc::new(RelayControl::new(settings.is_some()));
+    let listen_signal = crate::common::listen_signal();
+    tokio::pin!(listen_signal);
+    let mut pending_node = None;
+    let key = if let Some(settings) = settings {
+        let node = Node::prepare(settings, bind_addr, port, key, control.clone())?;
+        let sync = tokio::select! {
+            ready = node.initialize() => ready?,
+            signal = &mut listen_signal => return signal,
+        };
+        let key = node.public_key()?;
+        pending_node = Some((node, sync));
+        key
+    } else {
+        get_server_sk(key)?
+    };
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -191,23 +308,23 @@ pub async fn start_with_bind(
         BLOCKLIST_FILE,
         BLOCKLIST.read().await.len()
     );
-    log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
-    log::info!("Listening on websocket :{}", port2);
+    if pending_node.is_none() {
+        crate::relay_report::start();
+    }
     let main_task = async move {
         loop {
-            log::info!("Start");
-            io_loop(
-                crate::common::listen_tcp(bind_addr, port).await?,
-                crate::common::listen_tcp(bind_addr, port2).await?,
-                crate::common::listen_console(bind_addr, port).await?,
-                &key,
-            )
-            .await;
+            let tcp = crate::common::listen_tcp(bind_addr, port).await?;
+            let ws = crate::common::listen_tcp(bind_addr, port2).await?;
+            let console = crate::common::listen_console(bind_addr, port).await?;
+            log::info!("Listening on tcp :{}", port);
+            log::info!("Listening on websocket :{}", port2);
+            if let Some((node, sync)) = pending_node.take() {
+                node.start(sync);
+            }
+            io_loop(tcp, ws, console, &key, &control).await;
         }
     };
-    crate::relay_report::start();
-    let listen_signal = crate::common::listen_signal();
     tokio::select!(
         res = main_task => res,
         res = listen_signal => res,
@@ -268,12 +385,23 @@ fn check_params() {
     )
 }
 
-async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
+async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
     use std::fmt::Write;
 
     let mut res = "".to_owned();
     let mut fds = cmd.trim().split(' ');
-    match fds.next() {
+    let command = fds.next();
+    if control.managed
+        && fds.clone().next().is_some()
+        && matches!(
+            command,
+            Some("downgrade-threshold" | "dt" | "downgrade-start-check" | "t"
+                | "limit-speed" | "ls" | "total-bandwidth" | "tb" | "single-bandwidth" | "sb")
+        )
+    {
+        return "Relay limits are managed by iDesk Web\n".to_owned();
+    }
+    match command {
         Some("h") => {
             res = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
@@ -389,7 +517,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
                 if let Ok(v) = v.parse::<f64>() {
                     if v > 0. {
                         TOTAL_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                        limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
+                        control.limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
                     }
                 }
             } else {
@@ -447,18 +575,21 @@ async fn io_loop(
     listener2: TcpListener,
     listener_console: Option<TcpListener>,
     key: &str,
+    control: &Arc<RelayControl>,
 ) {
-    check_params();
-    let limiter = <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
     let mut cleanup = interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = cleanup.tick() => PEERS.lock().await.expire(Instant::now()),
+            _ = cleanup.tick() => {
+                let mut peers = PEERS.lock().await;
+                peers.discard_previous_generation(control.generation.load(Ordering::SeqCst));
+                peers.expire(Instant::now());
+            }
             res = listener.accept() => {
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
                        log::error!("listener.accept failed: {}", err);
@@ -470,7 +601,7 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, true).await;
+                        handle_connection(stream, addr, control, key, true).await;
                     }
                     Err(err) => {
                        log::error!("listener2.accept failed: {}", err);
@@ -482,7 +613,7 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
                        log::error!("console listener.accept failed: {}", err);
@@ -497,25 +628,29 @@ async fn io_loop(
 async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
-    limiter: &Limiter,
+    control: &Arc<RelayControl>,
     key: &str,
     ws: bool,
 ) {
     let ip = crate::common::norm_ip(addr.ip());
     if !ws && ip.is_loopback() {
-        let limiter = limiter.clone();
+        let control = control.clone();
         tokio::spawn(async move {
             let mut stream = stream;
             let mut buffer = [0; 1024];
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
-                    let res = check_cmd(data, limiter).await;
+                    let res = check_cmd(data, &control).await;
                     if let Err(err) = crate::common::write_console_reply(&mut stream, &res).await {
                         log::warn!("Failed to send hbbr console reply: {err}");
                     }
                 }
             }
         });
+        return;
+    }
+    let generation = control.generation.load(Ordering::SeqCst);
+    if !control.accepts(generation) {
         return;
     }
     let ip = ip.to_string();
@@ -525,9 +660,9 @@ async fn handle_connection(
     }
     let Ok(permit) = HANDSHAKES.clone().try_acquire_owned() else { return };
     let key = key.to_owned();
-    let limiter = limiter.clone();
+    let handshake = Handshake { control: control.clone(), generation, permit };
     tokio::spawn(async move {
-        allow_err!(make_pair(stream, addr, &key, limiter, ws, permit).await);
+        allow_err!(make_pair(stream, addr, &key, ws, handshake).await);
     });
 }
 
@@ -535,9 +670,8 @@ async fn make_pair(
     stream: TcpStream,
     mut addr: SocketAddr,
     key: &str,
-    limiter: Limiter,
     ws: bool,
-    permit: OwnedSemaphorePermit,
+    handshake: Handshake,
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -561,11 +695,11 @@ async fn make_pair(
             log::info!("{} blocked", addr.ip());
             return Ok(());
         }
-        make_pair_(ws_stream, addr, key, limiter, permit).await;
+        make_pair_(ws_stream, addr, key, handshake).await;
     } else {
         let mut stream = FramedStream::from(stream, addr);
         stream.codec_mut().set_max_packet_length(MAX_BEFORE_PAIRING);
-        make_pair_(stream, addr, key, limiter, permit).await;
+        make_pair_(stream, addr, key, handshake).await;
     }
     Ok(())
 }
@@ -574,8 +708,7 @@ async fn make_pair_(
     mut stream: impl StreamTrait,
     addr: SocketAddr,
     key: &str,
-    limiter: Limiter,
-    permit: OwnedSemaphorePermit,
+    handshake: Handshake,
 ) {
     let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await else { return };
     let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
@@ -588,7 +721,12 @@ async fn make_pair_(
         return;
     }
     drop(bytes);
+    let Handshake { control, generation, permit } = handshake;
     let mut peers = PEERS.lock().await;
+    if !control.accepts(generation) {
+        return;
+    }
+    peers.discard_previous_generation(generation);
     let now = Instant::now();
     // The lookup and possible insertion must stay under the same lock.
     let Some(mut waiting) = peers.take(&rf.uuid, now) else {
@@ -610,9 +748,11 @@ async fn make_pair_(
     // Both addresses are effective client addresses after trusted proxy
     // handling. Recheck here in case a waiting client was just blocked.
     let ips = [addr, waiting.addr].map(|a| crate::common::norm_ip(a.ip()).to_string());
-    if listed(&BLOCKLIST, &ips).await {
+    if listed(&BLOCKLIST, &ips).await || !control.accepts(generation) {
         return;
     }
+    let rates = control.rates.read().unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(SessionRates::legacy);
     log::info!("Relay request from {} got paired", addr);
     let report = crate::relay_report::opened(
         &rf.uuid,
@@ -630,7 +770,8 @@ async fn make_pair_(
         log::info!("Both are raw");
     }
     let mut carried = 0;
-    if let Err(err) = relay(&ips, &mut stream, peer, limiter, id.clone(), &mut carried).await {
+    let limiter = control.limiter.clone();
+    if let Err(err) = relay(&ips, &mut stream, peer, limiter, rates, id.clone(), &mut carried).await {
         log::info!("Relay of {} closed: {}", addr, err);
     } else {
         log::info!("Relay of {} closed", addr);
@@ -652,6 +793,7 @@ async fn relay(
     stream: &mut impl StreamTrait,
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
+    rates: SessionRates,
     id: String,
     carried: &mut usize,
 ) -> ResultType<()> {
@@ -662,14 +804,11 @@ async fn relay(
     let mut highest_s = 0;
     let mut downgrade: bool = false;
     let mut blacked = listed(&BLACKLIST, ips).await;
-    let (sb, restricted) = session_bandwidth(
-        SINGLE_BANDWIDTH.load(Ordering::SeqCst),
-        LIMIT_SPEED.load(Ordering::SeqCst),
-    );
+    let (sb, restricted) = session_bandwidth(rates.single, rates.restricted);
     let limiter = <Limiter>::new(sb);
     let blacklist_limiter = <Limiter>::new(restricted);
     let downgrade_threshold =
-        (sb * DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100. / 1000.) as usize; // in bit/ms
+        (sb * rates.threshold as f64 / 100. / 1000.) as usize; // in bit/ms
     let mut timer = interval(Duration::from_secs(3));
     let mut last_recv_time = std::time::Instant::now();
     loop {
@@ -739,7 +878,7 @@ async fn relay(
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
             total_s = 0;
-            if elapsed > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
+            if elapsed > rates.after_ms.unwrap_or_else(|| DOWNGRADE_START_CHECK.load(Ordering::SeqCst))
                 && !downgrade
                 && total > elapsed * downgrade_threshold
             {
@@ -1002,6 +1141,7 @@ mod tests {
                 &mut stream,
                 &mut peer,
                 Limiter::new(f64::INFINITY),
+                SessionRates::legacy(),
                 "stalled-write-test".to_owned(),
                 &mut carried,
             ),
@@ -1024,6 +1164,25 @@ mod tests {
             conn_type: 0,
             addr: addr.parse().unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn managed_limits_are_read_only_and_pausing_invalidates_partial_pairs() {
+        let control = RelayControl::new(true);
+        for command in ["tb 1", "single-bandwidth 1", "ls 1", "dt 0.1", "t 1"] {
+            assert!(check_cmd(command, &control).await.contains("managed"));
+        }
+        assert!(check_cmd("tb", &control).await.contains("Mb/s"));
+        assert!(!control.accepts(0));
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        let mut peers = Waiters::default();
+        assert!(peers.insert("before".into(), waiting(Instant::now(), "192.0.2.1:1")));
+        control.pause();
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        assert!(!control.accepts(0));
+        assert!(control.accepts(1));
+        peers.discard_previous_generation(control.generation.load(Ordering::SeqCst));
+        assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
     }
 
     #[test]

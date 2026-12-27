@@ -45,6 +45,32 @@ pub fn validate_port(port: i32, minimum: i32) -> Result<()> {
     Ok(())
 }
 
+/// Keep the node's advertised address and the ID server's candidate list
+/// on the same normalization rules, including bracketed IPv6.
+pub fn relay_endpoint(host: &str, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port).to_string());
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(format!("[{ip}]:{port}"));
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.len() > 253 || !host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
+        return None;
+    }
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 pub fn parse_bind_address(value: &str) -> Result<Option<IpAddr>> {
     let value = value.trim();
     if value.is_empty() {
@@ -165,6 +191,16 @@ const CONSOLE_URL: &str = "IDESK_CONSOLE_URL";
 const SERVER_SECRET: &str = "IDESK_SERVER_SECRET";
 pub(crate) const POLICY_FAIL_CLOSED: &str = "IDESK_POLICY_FAIL_CLOSED";
 pub(crate) const PEER_DATABASE: &str = "./db_v2.sqlite3";
+
+/// Decide before importing a legacy working-directory .env. Partial node
+/// settings must reach node validation, never the unregistered relay path.
+pub fn node_configured() -> bool {
+    std::env::vars_os().any(|(key, value)| {
+        !value.is_empty() && matches!(arg_name(&key.to_string_lossy()).as_str(),
+            "IDESK-NODE-URL" | "IDESK-NODE-UID" | "IDESK-NODE-TOKEN"
+                | "IDESK-NODE-TOKEN-FILE" | "IDESK-NODE-DATA-DIR")
+    })
+}
 
 fn sqlite_path(db: &str) -> Result<PathBuf> {
     // The identity check must inspect the same decoded filename SQLx opens.

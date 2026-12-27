@@ -14,3 +14,7 @@ db_v2.sqlite3
 test.*
 .idea
 policy_snapshot.json*
+node_token
+instance_uid
+node_snapshot.json*
+relay-data/

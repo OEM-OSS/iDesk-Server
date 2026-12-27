@@ -1,0 +1,26 @@
+# One managed relay per project. Keep the token and data volume private.
+services:
+  relay:
+    image: oemoss/idesk-server:${IDESK_SERVER_TAG:?Set IDESK_SERVER_TAG}
+    command: ["idesk-hbbr", "-b", "0.0.0.0", "-p", "21117"]
+    environment:
+      IDESK_NODE_URL: "${IDESK_NODE_URL:?Set the HTTPS console URL}"
+      IDESK_NODE_UID: "${IDESK_NODE_UID:?Set the relay node UUID}"
+      IDESK_NODE_TOKEN_FILE: /run/idesk/node_token
+      IDESK_NODE_DATA_DIR: /root/relay
+    volumes:
+      - relay-data:/root
+      - type: bind
+        source: "${IDESK_NODE_TOKEN_FILE:?Set the host token file path}"
+        target: /run/idesk/node_token
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "${IDESK_RELAY_PUBLIC_PORT:-21117}:21117"
+      # Optional local reverse proxy for this node's WSS endpoint.
+      # - "127.0.0.1:21119:21119"
+    restart: unless-stopped
+
+volumes:
+  relay-data: {}
