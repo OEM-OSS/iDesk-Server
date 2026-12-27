@@ -1155,11 +1155,11 @@ mod tests {
         };
         let (stream, remote) = tokio::io::duplex(64);
         let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
-        let before = (COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes());
+        let before = (COUNTERS.active_pairs(), COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes());
         drop(remote);
         timeout(1000, make_pair_(FramedStream::from(stream, addr), addr, "", handshake)).await.unwrap();
         assert_eq!(permits.available_permits(), 1);
-        assert_eq!((COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes()), before);
+        assert_eq!((COUNTERS.active_pairs(), COUNTERS.waiting_pairs(), COUNTERS.forwarded_bytes()), before);
     }
 
     #[tokio::test]

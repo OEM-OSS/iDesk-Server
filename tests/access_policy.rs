@@ -1315,10 +1315,18 @@ async fn ws_register(port: i32, xff: &str, id: &str) -> Ws {
     ws_send(&mut ws, msg).await;
     match ws_reply(&mut ws, 3000).await.map(|m| m.union) {
         Some(Some(rendezvous_message::Union::RegisterPkResponse(r))) => {
+            assert!(r.relay_reporting, "negotiated stream reporting");
             assert_eq!(r.result.enum_value(), Ok(register_pk_response::Result::OK), "{id} registers")
         }
         other => panic!("unexpected reply to RegisterPk: {other:?}"),
     }
+    let mut report = RendezvousMessage::new();
+    report.set_register_peer(RegisterPeer {
+        id: id.to_owned(),
+        relay_hints: br#"{"schema":1,"samples":[]}"#.to_vec().into(),
+        ..Default::default()
+    });
+    ws_send(&mut ws, report).await;
     ws
 }
 

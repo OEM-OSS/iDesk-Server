@@ -124,7 +124,7 @@ fn client_endpoint(value: &str) -> Option<String> {
         return None;
     }
     if let Ok(addr) = value.parse::<SocketAddr>() {
-        return Some(addr.to_string());
+        return relay_endpoint(&addr.ip().to_string(), addr.port());
     }
     if let Some((host, port)) = value.split_once(':') {
         if !host.starts_with('[') && !port.contains(':') {
@@ -332,7 +332,7 @@ struct Entry {
     address: String,
     probe: String,
     health: Health,
-    // Independent smooth round-robin credits for native TCP and native WS.
+    // Independent smooth round-robin credits for native TCP, native WS and mapped WSS.
     credit: [i64; 3],
 }
 
@@ -804,6 +804,8 @@ mod tests {
             serde_json::json!({"schema":1,"candidates":["any.example"]}),
             serde_json::json!({"schema":1,"excluded_relays":vec![uid.clone();3]}),
             serde_json::json!({"schema":1,"manual":"0.0.0.0:21117"}),
+            serde_json::json!({"schema":1,"manual":"[::]:21117"}),
+            serde_json::json!({"schema":1,"manual":"[2001:db8::1]:0"}),
         ] {
             assert!(Report::parse(data.to_string().as_bytes()).is_none());
         }
@@ -843,6 +845,9 @@ mod tests {
         pool.install_runtime(rt).unwrap();
         assert_eq!(pick(&a, &a), "relay2.example:21117");
         pool.clear_runtime();
+        assert_eq!(pick(&a, &a), "relay1.example:21117");
+        // One missed probe must not undo the 3.2 debounce.
+        pool.apply_probe(31, vec![false, true]);
         assert_eq!(pick(&a, &a), "relay1.example:21117");
         pool.apply_probe(31, vec![false, true]);
         assert_eq!(pick(&a, &a), "relay2.example:21117");

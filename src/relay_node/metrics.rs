@@ -27,6 +27,11 @@ impl Counters {
         self.waiting.store(len, Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_pairs(&self) -> usize {
+        self.active.load(Relaxed)
+    }
+
     pub(crate) fn waiting_pairs(&self) -> usize {
         self.waiting.load(Relaxed)
     }
