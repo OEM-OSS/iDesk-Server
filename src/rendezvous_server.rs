@@ -1707,11 +1707,12 @@ impl RendezvousServer {
         transport: Transport,
         request: &RequestRelay,
     ) -> Result<(), &'static str> {
-        let peer = self.pm.get_in_memory(&request.id).await.ok_or(NO_RELAY)?;
-        let (_, peer_ws) = peer.read().await.endpoint().ok_or(NO_RELAY)?;
+        const OFFLINE: &str = "Remote desktop is offline";
+        let peer = self.pm.get_in_memory(&request.id).await.ok_or(OFFLINE)?;
+        let (_, peer_ws) = peer.read().await.endpoint().ok_or(OFFLINE)?;
         let route = transport.relay_route(&request.token, peer_ws);
         let mut controllers = self.tcp_punch.lock().await;
-        let controller = controllers.get_mut(&try_into_v4(addr)).ok_or(NO_RELAY)?;
+        let controller = controllers.get_mut(&try_into_v4(addr)).ok_or("Relay request expired")?;
         if !self.relay_pool.allows(route, &request.relay_server) {
             return Err(NO_RELAY);
         }

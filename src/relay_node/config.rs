@@ -43,7 +43,7 @@ impl Settings {
         if dir.try_exists()? {
             check_directory(&dir)?;
         }
-        let token = String::from_utf8(read_private(&file, 258)?)
+        let token = String::from_utf8(read_node_file(&file, 258, FileRole::Token)?)
             .ok().context("Invalid node token file")?;
         let token = token.trim_end_matches(['\r', '\n']);
         if !(32..=256).contains(&token.len())
@@ -70,7 +70,19 @@ pub(super) fn check_directory(dir: &Path) -> ResultType<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum FileRole {
+    Token,
+    State,
+}
+
 pub(super) fn read_private(path: &Path, limit: u64) -> ResultType<Vec<u8>> {
+    read_node_file(path, limit, FileRole::State)
+}
+
+fn read_node_file(path: &Path, limit: u64, role: FileRole) -> ResultType<Vec<u8>> {
+    #[cfg(not(unix))]
+    let _ = role;
     if !fs::symlink_metadata(path)?.is_file() {
         bail!("Expected a regular node file");
     }
@@ -78,8 +90,11 @@ pub(super) fn read_private(path: &Path, limit: u64) -> ResultType<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
-            bail!("Node files must have mode 0600");
+        let mode = file.metadata()?.permissions().mode() & 0o7777;
+        match role {
+            FileRole::Token if !matches!(mode, 0o400 | 0o600) => bail!("Node token must have mode 0400 or 0600"),
+            FileRole::State if mode != 0o600 => bail!("Node state files must have mode 0600"),
+            _ => {}
         }
     }
     let mut bytes = Vec::new();
@@ -125,7 +140,7 @@ pub(crate) fn validate_url(raw: &str) -> ResultType<String> {
     {
         bail!(invalid);
     }
-    match scheme {
+    match scheme.to_ascii_lowercase().as_str() {
         "https" => {}
         "http" if matches!(original_host, "127.0.0.1" | "[::1]") => {}
         _ => bail!(invalid),
@@ -226,6 +241,9 @@ mod tests {
 
     #[test]
     fn only_explicit_loopback_can_use_plain_http() {
+        assert_eq!(validate_url("HtTpS://A.example/").unwrap(), "https://a.example");
+        assert_eq!(validate_url("HTTP://[::1]/").unwrap(), "http://[::1]");
+        assert!(validate_url("Http://a.example").is_err());
         for url in ["http://127.0.0.1:80", "http://[::1]:8080/a", "https://a.example/idesk/"] {
             assert!(validate_url(url).is_ok(), "{url}");
         }
@@ -238,6 +256,18 @@ mod tests {
             assert!(validate_url(url).is_err(), "{url}");
         }
         assert_eq!(validate_url("https://A.example/prefix///").unwrap(), "https://a.example/prefix");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_mount_mode_is_allowed_only_for_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for mode in [0o400, 0o600, 0o640, 0o604, 0o700, 0o4600, 0o2600, 0o1600] {
+            fs::set_permissions(file.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(read_node_file(file.path(), 1, FileRole::Token).is_ok(), matches!(mode, 0o400 | 0o600));
+            assert_eq!(read_private(file.path(), 1).is_ok(), mode == 0o600);
+        }
     }
 
     #[test]

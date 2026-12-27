@@ -51,14 +51,14 @@ pub fn relay_endpoint(host: &str, port: u16) -> Option<String> {
     if port == 0 {
         return None;
     }
+    let host = host.strip_suffix('.').unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, port).to_string());
+        return (!ip.is_unspecified()).then(|| SocketAddr::new(ip, port).to_string());
     }
     if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
-        return Some(format!("[{ip}]:{port}"));
+        return (!ip.is_unspecified()).then(|| format!("[{ip}]:{port}"));
     }
-    let host = host.strip_suffix('.').unwrap_or(host);
     if host.len() > 253 || !host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
@@ -758,6 +758,15 @@ mod tests {
     use super::*;
     use hbb_common::tokio;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn wildcard_addresses_are_for_binding_only() {
+        for host in ["0.0.0.0", "0.0.0.0.", "::", "[::]", "0:0:0:0:0:0:0:0"] {
+            assert_eq!(relay_endpoint(host, 21117), None);
+        }
+        assert_eq!(relay_endpoint("[::1]", 21117).as_deref(), Some("[::1]:21117"));
+        assert!(parse_bind_address("0.0.0.0").unwrap().unwrap().is_unspecified());
+    }
 
     #[tokio::test]
     async fn console_reply_completes_partial_writes() {

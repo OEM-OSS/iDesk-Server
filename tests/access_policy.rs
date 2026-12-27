@@ -1030,6 +1030,8 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
         dir.path(), port, Some(&url), &[("MASK", "127.0.0.0/8"), ("LOCAL_IP", "127.0.0.9")],
     );
     wait_for_relays(port, &format!("{addr_b}\n{addr_c}")).await;
+    let mut offline = request_relay_at(port, "absent-target", "", &addr_b).await;
+    assert_relay_refused(&mut offline, "Remote desktop is offline").await;
     let target = Peer::register(port, "pool-target").await;
     for address in [&addr_b, &addr_c, &addr_b] {
         assert_forced_relay(port, &key, &target, address).await;
