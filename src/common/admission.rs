@@ -93,28 +93,28 @@ impl Drop for Permit {
     }
 }
 
-fn transient(err: &Error) -> bool {
+fn accept_retry_delay(err: &Error) -> Option<Duration> {
     if matches!(err.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected | ErrorKind::ConnectionRefused | ErrorKind::BrokenPipe
         | ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut)
     {
-        return true;
+        return Some(Duration::ZERO);
     }
     #[cfg(unix)]
-    {
+    let exhausted = {
         use hbb_common::libc::{EMFILE, ENFILE, ENOBUFS, ENOMEM};
         matches!(err.raw_os_error(), Some(EMFILE | ENFILE | ENOBUFS | ENOMEM))
-    }
+    };
     #[cfg(windows)]
-    {
-        // WSAEMFILE, WSAENOBUFS and ERROR_TOO_MANY_OPEN_FILES.
-        matches!(err.raw_os_error(), Some(10024 | 10055 | 4))
-    }
+    // WSAEMFILE, WSAENOBUFS, too many open files, not enough memory, out of memory.
+    let exhausted = matches!(err.raw_os_error(), Some(10024 | 10055 | 4 | 8 | 14));
+    #[cfg(not(any(unix, windows)))]
+    let exhausted = false;
+    (exhausted || err.kind() == ErrorKind::OutOfMemory).then_some(Duration::from_millis(50))
 }
 
 pub(crate) async fn retry_accept(err: &Error) -> bool {
-    if !transient(err) {
-        return false;
-    }
+    let Some(delay) = accept_retry_delay(err) else { return false };
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -123,7 +123,9 @@ pub(crate) async fn retry_accept(err: &Error) -> bool {
             *last = Some(Instant::now());
         }
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     true
 }
 
@@ -153,14 +155,32 @@ mod tests {
     }
 
     #[test]
-    fn resource_and_connection_errors_do_not_recreate_listeners() {
-        for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::Interrupted] {
-            assert!(transient(&kind.into()));
+    fn per_connection_accept_errors_retry_without_stalling_the_listener() {
+        for kind in [
+            ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::Interrupted,
+            ErrorKind::NotConnected, ErrorKind::ConnectionRefused, ErrorKind::BrokenPipe,
+            ErrorKind::WouldBlock, ErrorKind::TimedOut,
+        ] {
+            assert_eq!(accept_retry_delay(&kind.into()), Some(Duration::ZERO));
         }
+        assert_eq!(accept_retry_delay(&ErrorKind::InvalidInput.into()), None);
+        assert_eq!(accept_retry_delay(&ErrorKind::PermissionDenied.into()), None);
+    }
+
+    #[test]
+    fn only_exhausted_resources_back_off_on_accept() {
+        let delay = Some(Duration::from_millis(50));
+        assert_eq!(accept_retry_delay(&ErrorKind::OutOfMemory.into()), delay);
         #[cfg(unix)]
-        for code in [hbb_common::libc::EMFILE, hbb_common::libc::ENFILE] {
-            assert!(transient(&Error::from_raw_os_error(code)));
+        {
+            use hbb_common::libc::{EMFILE, ENFILE, ENOBUFS, ENOMEM};
+            for code in [EMFILE, ENFILE, ENOBUFS, ENOMEM] {
+                assert_eq!(accept_retry_delay(&Error::from_raw_os_error(code)), delay);
+            }
         }
-        assert!(!transient(&ErrorKind::InvalidInput.into()));
+        #[cfg(windows)]
+        for code in [10024, 10055, 4, 8, 14] {
+            assert_eq!(accept_retry_delay(&Error::from_raw_os_error(code)), delay);
+        }
     }
 }
