@@ -336,7 +336,14 @@ impl Controller {
                 RelayAttempt::Selected { route, address: selected, uuid: None } => {
                     if ack == Some(true) { continue; }
                     let uid = pool.uid(*route, selected);
-                    if uid.is_some() && uid == pool.uid(*route, address) { 3 } else { 1 }
+                    if uid.is_some() && uid == pool.uid(*route, address) {
+                        3
+                    } else if pool.managed() {
+                        // A delayed answer for an earlier selection cannot consume this one.
+                        continue;
+                    } else {
+                        1
+                    }
                 }
                 RelayAttempt::Punch(_) if ack != Some(true) => 2,
                 _ => continue,
@@ -1314,7 +1321,7 @@ impl RendezvousServer {
                     allow_err!(self.handle_local_addr(la, addr, (!ws).then_some(peer_ip), reply).await);
                 }
                 rendezvous_message::Union::IceCandidate(ice) => {
-                    return TcpActivity::forwarded(self.handle_ice_candidate(ice, addr, peer_ip).await);
+                    return self.handle_ice_candidate(ice, addr, peer_ip).await;
                 }
                 rendezvous_message::Union::TestNatRequest(tar) => {
                     let mut msg_out = RendezvousMessage::new();
@@ -2058,14 +2065,11 @@ impl RendezvousServer {
     /// (`socket_addr` set). Anything else is dropped.
     async fn handle_ice_candidate(
         &mut self, ice: IceCandidate, addr: SocketAddr, sender: IpAddr,
-    ) -> bool {
-        if ice.candidate.is_empty()
-            || ice.candidate.len() > webrtc_signal::MAX_CANDIDATE_LEN
-            || ice.session_key.len() > webrtc_signal::MAX_SESSION_KEY_LEN
-            || ice.id.is_empty() == ice.socket_addr.is_empty()
-        {
-            return false;
-        }
+    ) -> TcpActivity {
+        let valid = !ice.candidate.is_empty()
+            && ice.candidate.len() <= webrtc_signal::MAX_CANDIDATE_LEN
+            && ice.session_key.len() <= webrtc_signal::MAX_SESSION_KEY_LEN
+            && ice.id.is_empty() != ice.socket_addr.is_empty();
         let now = Instant::now();
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_ice_candidate(IceCandidate {
@@ -2077,27 +2081,33 @@ impl RendezvousServer {
             let source = try_into_v4(addr);
             let target_ip = {
                 let mut routes = self.webrtc.lock().await;
-                if !routes.allow_to_peer(source, &ice.id, now) {
-                    return false;
+                let Some(route) = routes.get(source, now) else { return TcpActivity::Complete };
+                let ip = route.target_ip;
+                // Reject only this frame. Do not renew the receive timeout or tear down
+                // the answer path when the controller runs out of trickle ICE slots.
+                if !valid || !routes.allow_to_peer(source, &ice.id, now) {
+                    return TcpActivity::RetryWithoutRefresh;
                 }
-                let Some(route) = routes.get(source, now) else { return false };
-                route.target_ip
+                ip
             };
-            return self.send_to_peer(&ice.id, target_ip, msg_out).await.is_ok();
+            return TcpActivity::forwarded(self.send_to_peer(&ice.id, target_ip, msg_out).await.is_ok());
+        }
+        if !valid {
+            return TcpActivity::Complete;
         }
         let controller = try_into_v4(AddrMangle::decode(&ice.socket_addr));
         let mut routes = self.webrtc.lock().await;
         if !routes.allow_to_controller(controller, sender, now) {
-            return false;
+            return TcpActivity::Complete;
         }
         let sink = routes.get(controller, now).and_then(|route| route.sink.clone());
         if let Some(sink) = sink {
             if Self::send_to_shared(&sink, msg_out) {
-                return true;
+                return TcpActivity::Refresh;
             }
             routes.close(controller);
         }
-        false
+        TcpActivity::Complete
     }
 
     #[inline]
@@ -3361,8 +3371,7 @@ mod tests {
         assert!(controller.claim(&pool, ip, "target", "", None).is_none());
     }
 
-    #[test]
-    fn retransmitted_punches_keep_both_normalized_allocations() {
+    fn two_managed_relays() -> RelayPool {
         let pool = RelayPool::default();
         let nodes: Vec<_> = [("a.example", 1), ("b.example", 2)].iter().map(|(host, id)| {
             serde_json::json!({
@@ -3373,6 +3382,34 @@ mod tests {
         let json = serde_json::json!({"schema":1,"version":1,"nodes":nodes});
         pool.install(&serde_json::from_value(json).unwrap()).unwrap();
         pool.apply_probe(1, vec![true, true]);
+        pool
+    }
+
+    #[test]
+    fn late_duplicate_relay_response_does_not_claim_the_next_selection() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let ip = "192.0.2.20".parse().unwrap();
+        let selected = |host: &str| RelayAttempt::Selected {
+            route: RelayRoute::Native, address: host.into(), uuid: None,
+        };
+        assert!(controller.remember("target", ip, selected("a.example:21117")));
+        assert!(controller.claim(&pool, ip, "", "a.example", Some(false)).is_some());
+        assert!(controller.remember("target", ip, selected("b.example:21117")));
+        assert!(controller.claim(&pool, ip, "", "A.EXAMPLE.", Some(false)).is_none());
+        assert!(controller.claim(&pool, ip, "target", "unknown.example", Some(false)).is_none());
+        let (_, attempt) = controller.claim(&pool, ip, "", "b.example", Some(false)).unwrap();
+        assert!(matches!(attempt, RelayAttempt::Selected { address, .. } if address == "b.example:21117"));
+        assert!(controller.pending.is_empty());
+
+        assert!(controller.remember("target", ip, selected("b.example:21117")));
+        assert!(controller.claim(&RelayPool::default(), ip, "", "legacy.example", Some(false)).is_some());
+    }
+
+    #[test]
+    fn retransmitted_punches_keep_both_normalized_allocations() {
+        let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
         let mut controller = Controller { connection, pending: VecDeque::new() };
         let ip = "192.0.2.20".parse().unwrap();

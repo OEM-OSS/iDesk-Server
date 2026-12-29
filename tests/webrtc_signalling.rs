@@ -291,8 +291,19 @@ async fn offer_answer_and_candidates_travel_between_the_two() {
     trickle.send(candidate("", &ph.socket_addr, "device-2")).await;
     expect_candidate(controller.recv(3000).await, "device-2");
 
-    controller.send(candidate(&device.id, &[], "controller-1")).await;
-    expect_candidate(device.forwarded(3000).await, "controller-1");
+    // Invalid fields cost no slot. The 65th valid candidate is dropped, but the
+    // controller must still be able to receive the device's next candidate.
+    controller.send(candidate(&device.id, &[], "")).await;
+    controller.send(candidate(&device.id, &[], &"x".repeat(2049))).await;
+    for slot in 1..=64 {
+        let text = format!("controller-{slot}");
+        controller.send(candidate(&device.id, &[], &text)).await;
+        expect_candidate(device.forwarded(3000).await, &text);
+    }
+    controller.send(candidate(&device.id, &[], "controller-65")).await;
+    assert!(device.forwarded(300).await.is_none());
+    trickle.send(candidate("", &ph.socket_addr, "device-after-65")).await;
+    expect_candidate(controller.recv(3000).await, "device-after-65");
 
     // A route goes to the device offered to and no other.
     controller.send(candidate(&bystander.id, &[], "stray")).await;
