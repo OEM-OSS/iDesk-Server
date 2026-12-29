@@ -128,8 +128,10 @@ pub struct AddrMangle();
 #[inline]
 pub fn try_into_v4(addr: SocketAddr) -> SocketAddr {
     match addr {
-        SocketAddr::V6(v6) if !addr.ip().is_loopback() => {
-            if let Some(v4) = v6.ip().to_ipv4() {
+        SocketAddr::V6(v6) => {
+            // Only ::ffff:a.b.c.d represents an IPv4 peer. Preserve the
+            // address family of ::a.b.c.d across signalling round trips.
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
                 SocketAddr::new(IpAddr::V4(v4), addr.port())
             } else {
                 addr
@@ -630,10 +632,13 @@ mod test {
         let addr = "[::ffff:127.0.0.1]:8080".parse().unwrap();
         let addr_v4 = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(AddrMangle::decode(&AddrMangle::encode(addr)), addr_v4);
-        assert_eq!(
-            AddrMangle::decode(&AddrMangle::encode("[::127.0.0.1]:8080".parse().unwrap())),
-            addr_v4
-        );
+        for input in ["[::127.0.0.1]:8080", "[::192.168.0.1]:8080", "[::]:8080"] {
+            let original = input.parse().unwrap();
+            let decoded = AddrMangle::decode(&AddrMangle::encode(original));
+            assert_eq!(decoded, original);
+            assert!(decoded.is_ipv6());
+            assert!(!decoded.ip().is_loopback());
+        }
         assert_eq!(AddrMangle::decode(&AddrMangle::encode(addr_v4)), addr_v4);
         let addr_v6 = "[ef::fe]:8080".parse().unwrap();
         assert_eq!(AddrMangle::decode(&AddrMangle::encode(addr_v6)), addr_v6);

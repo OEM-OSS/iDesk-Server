@@ -635,8 +635,43 @@ async fn unmanaged_hints_and_wrong_source_local_address_do_not_break_a_valid_pun
 }
 
 #[tokio::test]
+async fn standalone_relay_key_is_bound_to_the_signalling_connection() {
+    let server = Server::start_with("127.0.0.0/8,::1/128", &["-r", "relay.example"], &[]).await;
+    let mut target = server.ws_ip("198.51.100.34").await;
+    register(&mut target, "123456771").await;
+    let mut controller = server.ws_ip("198.51.100.35").await;
+    send(&mut controller, punch("123456771", &server.key)).await;
+    assert!(recv(&mut target).await.has_punch_hole());
+    let request = |key: &str, endpoint: &str| {
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(RequestRelay {
+            id: "123456771".into(),
+            uuid: "session-relay".into(),
+            licence_key: key.to_owned(),
+            relay_server: endpoint.to_owned(),
+            ..Default::default()
+        });
+        msg
+    };
+    for (key, address) in [
+        ("", "relay.example"),
+        ("incorrect", "relay.example"),
+        (server.key.as_str(), "relay.example:21118"),
+        (server.key.as_str(), "other.example"),
+    ] {
+        let mut other = server.ws_ip("198.51.100.35").await;
+        send(&mut other, request(key, address)).await;
+        assert!(!recv(&mut other).await.relay_response().refuse_reason.is_empty());
+    }
+    send(&mut controller, request("", "RELAY.example.:21117")).await;
+    let forwarded = recv(&mut target).await;
+    assert!(forwarded.has_request_relay());
+    assert_eq!(forwarded.request_relay().relay_server, "RELAY.example.:21117");
+}
+
+#[tokio::test]
 async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
-    let server = Server::start().await;
+    let server = Server::start_with("127.0.0.0/8,::1/128", &["-r", "relay.example"], &[]).await;
     let mut device = server.ws_ip("198.51.100.30").await;
     register(&mut device, "123456770").await;
     let mut controller = server.ws_ip("198.51.100.31").await;
@@ -692,15 +727,20 @@ async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
     for uuid in ["first", "second"] {
         let mut responder = server.ws_ip("198.51.100.30").await;
         let mut response = RendezvousMessage::new();
-        response.set_relay_response(RelayResponse {
+        let mut reply = RelayResponse {
             socket_addr: correlation.clone(),
             uuid: uuid.into(),
             ..Default::default()
-        });
+        };
+        // No device ID was supplied for an authoritative key lookup.
+        reply.set_pk(vec![0x42; 32].into());
+        response.set_relay_response(reply);
         send(&mut responder, response).await;
     }
     // Two connections race; whichever is handled first is the one delivered.
-    let got = recv(&mut controller).await.relay_response().uuid.clone();
+    let response = recv(&mut controller).await;
+    assert!(response.relay_response().pk().is_empty());
+    let got = response.relay_response().uuid.clone();
     assert!(got == "first" || got == "second", "{got}");
     let extra = timeout(Duration::from_millis(500), async {
         loop {

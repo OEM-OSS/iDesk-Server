@@ -204,6 +204,17 @@ pub fn node_configured() -> bool {
     })
 }
 
+// Check process settings before choosing a role, and check again after
+// loading a server file. The Web marker itself is process-only.
+pub fn check_server_mode() -> Result<()> {
+    if matches!(std::env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1"))
+        && node_configured()
+    {
+        hbb_common::bail!("IDESK_MANAGED_SERVER cannot be combined with IDESK_NODE_*");
+    }
+    Ok(())
+}
+
 fn sqlite_path(db: &str) -> Result<PathBuf> {
     // The identity check must inspect the same decoded filename SQLx opens.
     let options: sqlx::sqlite::SqliteConnectOptions = db.parse()?;
@@ -326,6 +337,7 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
         link.extend(layer.into_iter().filter(|(_, value)| !value.is_empty()));
     }
 
+    check_server_mode()?;
     let url = link
         .get(CONSOLE_URL)
         .is_some_and(|s| !s.trim_end_matches('/').is_empty());

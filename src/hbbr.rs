@@ -44,6 +44,7 @@ fn main() -> ResultType<()> {
         .about("iDesk Server — relay service")
         .args_from_usage(&args)
         .get_matches();
+    common::check_server_mode()?;
     let node = if common::node_configured() {
         // The relay's working directory may once have belonged to hbbs.
         // Never import its .env, shared console secret, or identity.

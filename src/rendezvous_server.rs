@@ -123,16 +123,25 @@ impl Reader {
     async fn next(&mut self) -> ResultType<Option<BytesMut>> {
         match self {
             Self::Tcp(reader) => Ok(reader.next().await.transpose()?),
-            Self::Ws(reader) => loop {
-                match reader.next().await {
-                    Some(Ok(tungstenite::Message::Binary(bytes))) => {
-                        return Ok(Some(BytesMut::from(&bytes[..])))
-                    }
-                    Some(Ok(tungstenite::Message::Close(_))) | None => return Ok(None),
-                    Some(Err(err)) => return Err(err.into()),
-                    Some(Ok(_)) => continue,
+            Self::Ws(reader) => Self::next_ws(reader).await,
+        }
+    }
+
+    async fn next_ws(
+        reader: &mut (impl hbb_common::futures_util::Stream<
+            Item = Result<tungstenite::Message, tungstenite::Error>,
+        > + Unpin),
+    ) -> ResultType<Option<BytesMut>> {
+        loop {
+            match reader.next().await {
+                Some(Ok(tungstenite::Message::Binary(bytes))) => {
+                    return Ok(Some(BytesMut::from(&bytes[..])))
                 }
-            },
+                Some(Ok(tungstenite::Message::Close(_))) | None => return Ok(None),
+                Some(Err(err)) => return Err(err.into()),
+                // Keep deadlines and shutdown observable under a flood of control frames.
+                Some(Ok(_)) => tokio::task::yield_now().await,
+            }
         }
     }
 }
@@ -347,11 +356,18 @@ impl Controller {
                 RelayAttempt::Selected { route, address: selected, uuid: None } => {
                     if ack == Some(true) { continue; }
                     let same = same_endpoint(selected, address);
-                    if same && pool.uid(*route, selected).is_some() {
+                    let selected_uid = pool.uid(*route, selected);
+                    if same && selected_uid.is_some() {
+                        4
+                    } else if same {
+                        // A reply for a removed node must consume its own pending
+                        // selection before a generic punch or healthy allocation.
                         3
-                    } else if ack.is_none() || same || !pool.managed() {
-                        // Direct replies survive a missing fallback. An exact reply
-                        // from a removed node must reach the immediate refusal path.
+                    } else if !pool.managed() || (ack.is_none()
+                        && !(selected_uid.is_some() && pool.uid(*route, address).is_some()))
+                    {
+                        // Direct replies survive an unusable fallback, but an
+                        // active A cannot spend the outstanding selection for B.
                         1
                     } else {
                         // Do not let a late relay offer consume a different allocation.
@@ -435,6 +451,29 @@ impl LegacyRelayPool {
         if Arc::ptr_eq(&self.configured, source) && !reachable.is_empty() {
             self.active = Arc::new(reachable);
         }
+    }
+}
+
+// This state belongs to a single signalling connection. A transport key
+// exchange or a successful request from the same IP is not a licence check.
+struct ConnectionKey<'a> {
+    expected: &'a str,
+    verified: bool,
+}
+
+impl ConnectionKey<'_> {
+    fn check(&mut self, supplied: &str) {
+        self.verified = !self.expected.is_empty() && self.expected == supplied;
+    }
+
+    fn permits_relay(&mut self, request: &RequestRelay, configured: &[String]) -> bool {
+        // A fresh relay connection may carry its own key. A retry may
+        // omit it only if this connection has already proved possession.
+        if !request.licence_key.is_empty() {
+            self.check(&request.licence_key);
+        }
+        self.verified && (request.relay_server.is_empty()
+            || configured.iter().any(|entry| same_endpoint(entry, &request.relay_server)))
     }
 }
 
@@ -524,6 +563,7 @@ async fn record_punch_req(from_ip: String, to_ip: String, to_id: String) {
 #[derive(Clone)]
 struct Inner {
     serial: i32,
+    standalone_key: bool,
     version: String,
     software_url: String,
     mask: Option<Ipv4Network>,
@@ -670,6 +710,7 @@ impl RendezvousServer {
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
+                standalone_key: !key.is_empty() && crate::common::console_link().is_none(),
                 version,
                 software_url,
                 sk,
@@ -856,6 +897,8 @@ impl RendezvousServer {
                                 log::debug!("UDP reply to {} failed: {}", addr, err);
                             }
                         }
+                        #[cfg(windows)]
+                        Some(Err(err)) if udp_connection_reset(&err) => continue,
                         Some(Err(err)) => {
                             log::error!("udp failure: {}", err);
                             return LoopFailure::UdpSocket;
@@ -988,7 +1031,7 @@ impl RendezvousServer {
                     // UDP LocalAddr is intentionally unsupported to avoid UDP reflection/amplification
                 }
                 Some(rendezvous_message::Union::ConfigureUpdate(mut cu)) => {
-                    if try_into_v4(addr).ip().is_loopback() && cu.serial > self.inner.serial {
+                    if is_control_source(addr) && cu.serial > self.inner.serial {
                         let mut inner: Inner = (*self.inner).clone();
                         inner.serial = cu.serial;
                         self.inner = Arc::new(inner);
@@ -1209,13 +1252,14 @@ impl RendezvousServer {
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         peer_ip: IpAddr,
-        key: &str,
+        key: &mut ConnectionKey<'_>,
         transport: Transport,
     ) -> TcpActivity {
         let ws = transport != Transport::Native;
         if let Some(payload) = msg_in.union {
             match payload {
                 rendezvous_message::Union::PunchHoleRequest(mut ph) => {
+                    key.check(&ph.licence_key);
                     // A WebRTC offer carries every interface address of the
                     // controller, and the answer and candidates sent back carry
                     // the device's. 1.5 clients only offer on an encrypted
@@ -1228,7 +1272,7 @@ impl RendezvousServer {
                         }
                     }
                     return self.handle_tcp_punch_hole_request(
-                        addr, peer_ip, ph, key, transport, sink,
+                        addr, peer_ip, ph, key.expected, transport, sink,
                     ).await.unwrap_or(TcpActivity::Complete);
                 }
                 rendezvous_message::Union::RequestRelay(mut rf) => {
@@ -1240,6 +1284,13 @@ impl RendezvousServer {
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
                         return TcpActivity::Complete;
+                    }
+                    if self.inner.standalone_key {
+                        let configured = self.relays().configured.clone();
+                        if !key.permits_relay(&rf, &configured) {
+                            Self::send_to_sink(sink, Self::relay_refusal(NO_RELAY)).await;
+                            return TcpActivity::Complete;
+                        }
                     }
                     let admission = policy::check_initiator(&rf.token, peer_ip, &rf.id)
                         .and_then(|_| policy::check_target(&rf.id));
@@ -1298,6 +1349,8 @@ impl RendezvousServer {
                     if !id.is_empty() {
                         let pk = self.get_pk(&rr.version, id).await;
                         rr.set_pk(pk);
+                    } else {
+                        rr.clear_pk();
                     }
                     let mut msg_out = RendezvousMessage::new();
                     rr.relay_uid.clear();
@@ -1603,6 +1656,11 @@ impl RendezvousServer {
             return Ok((refusal, None));
         }
         let id = std::mem::take(&mut ph.id);
+        if let Err(reason) = policy::check_target(&id) {
+            log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&id), reason);
+            let refusal = Self::punch_refusal(punch_hole_response::Failure::ID_NOT_EXIST, reason);
+            return Ok((refusal, None));
+        }
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
@@ -1620,12 +1678,6 @@ impl RendezvousServer {
                 let peer = peer.read().await;
                 (peer.endpoint(), peer.relay_report.clone())
             };
-            if let Err(reason) = policy::check_target(&id) {
-                log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&id), reason);
-                let refusal =
-                    Self::punch_refusal(punch_hole_response::Failure::ID_NOT_EXIST, reason);
-                return Ok((refusal, None));
-            }
             if endpoint.is_none() {
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -1641,8 +1693,8 @@ impl RendezvousServer {
             };
             // record punch hole request (from addr -> peer id/peer_addr)
             record_punch_req(
-                try_into_v4(addr).ip().to_string(),
-                try_into_v4(peer_addr).ip().to_string(),
+                norm_ip(addr.ip()).to_string(),
+                norm_ip(peer_addr.ip()).to_string(),
                 id.clone(),
             )
             .await;
@@ -1657,15 +1709,7 @@ impl RendezvousServer {
             // ALWAYS_USE_RELAY still permits native LAN discovery. An explicit
             // client request must reach the device in PunchHole instead.
             let same_intranet = !skip_lan
-                && (peer_is_lan && is_lan || {
-                    // Stream connections are keyed v4; UDP peers on a
-                    // dual-stack socket may still be v4-mapped.
-                    match (try_into_v4(peer_addr), try_into_v4(addr)) {
-                        (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
-                        (SocketAddr::V6(a), SocketAddr::V6(b)) => a.ip() == b.ip(),
-                        _ => false,
-                    }
-                });
+                && (peer_is_lan && is_lan || norm_ip(peer_addr.ip()) == norm_ip(addr.ip()));
             let route = transport.relay_route(&ph.token, peer_ws);
             let hints = RelayReport::parse(&ph.relay_hints);
             let route = hints.as_ref().map_or(route, |h| h.mapped_route(route));
@@ -2388,7 +2432,7 @@ impl RendezvousServer {
                     if page_size == 0 { page_size = 10; }
                     for (_, e) in lock.iter().enumerate().skip(start).take(page_size) {
                         let age = e.tm.elapsed();
-                        let event_system = std::time::SystemTime::now() - age;
+                        let event_system = punch_event_time(std::time::SystemTime::now(), age);
                         let event_iso = chrono::DateTime::<chrono::Utc>::from(event_system)
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                         let _ = writeln!(res, "{} {} -> {}@{}", event_iso, e.from_ip, e.to_id, e.to_ip);
@@ -2436,8 +2480,7 @@ impl RendezvousServer {
     async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr) {
         let Some(permit) = SIGNAL_CONNECTIONS.acquire(addr.ip()) else { return };
         let mut rs = self.clone();
-        let ip = try_into_v4(addr).ip();
-        if ip.is_loopback() {
+        if is_control_source(addr) {
             tokio::spawn(async move {
                 let _permit = permit;
                 let mut stream = stream;
@@ -2574,6 +2617,7 @@ impl RendezvousServer {
             connection.set_secure();
         }
         let mut sink = Some(Sink::Queued(connection.clone()));
+        let mut connection_key = ConnectionKey { expected: key, verified: false };
         let mut bound: Option<String> = None;
         let mut decrypt: Option<Encrypt> = None;
         let mut last_received = Instant::now();
@@ -2638,7 +2682,9 @@ impl RendezvousServer {
                         if let (Some(old), Some(new)) = (&bound, &registering) {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
-                        let activity = self.handle_tcp(message, &mut sink, connection.addr, peer_ip, key, transport).await;
+                        let activity = self.handle_tcp(
+                            message, &mut sink, connection.addr, peer_ip, &mut connection_key, transport,
+                        ).await;
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
@@ -2814,21 +2860,29 @@ impl RendezvousServer {
 
     #[inline]
     fn is_lan(&self, addr: SocketAddr) -> bool {
-        if let Some(network) = &self.inner.mask {
-            match addr {
-                SocketAddr::V4(v4_socket_addr) => {
-                    return network.contains(*v4_socket_addr.ip());
-                }
-
-                SocketAddr::V6(v6_socket_addr) => {
-                    if let Some(v4_addr) = v6_socket_addr.ip().to_ipv4() {
-                        return network.contains(v4_addr);
-                    }
-                }
-            }
-        }
-        false
+        self.inner.mask.as_ref().is_some_and(|network| in_lan(network, addr.ip()))
     }
+}
+
+fn is_control_source(addr: SocketAddr) -> bool {
+    norm_ip(addr.ip()).is_loopback()
+}
+
+fn in_lan(network: &Ipv4Network, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => network.contains(ip),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().is_some_and(|ip| network.contains(ip)),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn udp_connection_reset(err: &hbb_common::anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+}
+
+fn punch_event_time(now: std::time::SystemTime, age: Duration) -> std::time::SystemTime {
+    now.checked_sub(age).unwrap_or(std::time::UNIX_EPOCH)
 }
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
@@ -3366,6 +3420,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_and_lan_checks_only_collapse_mapped_ipv6() {
+        let network: Ipv4Network = "127.0.0.0/8".parse().unwrap();
+        for (text, loopback, lan) in [
+            ("127.0.0.1:1234", true, true),
+            ("[::1]:1234", true, false),
+            ("[::ffff:127.0.0.1]:1234", true, true),
+            ("[::127.0.0.1]:1234", false, false),
+            ("[::ffff:192.0.2.1]:1234", false, false),
+        ] {
+            let addr: SocketAddr = text.parse().unwrap();
+            assert_eq!(is_control_source(addr), loopback, "{text}");
+            assert_eq!(in_lan(&network, addr.ip()), lan, "{text}");
+            assert_eq!(in_lan(&network, try_into_v4(addr).ip()), lan, "{text}");
+        }
+        let network = "192.168.0.0/16".parse().unwrap();
+        assert!(in_lan(&network, "::ffff:192.168.1.2".parse().unwrap()));
+        assert!(!in_lan(&network, "::192.168.1.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn standalone_relay_requires_the_connection_key_and_a_configured_destination() {
+        let configured = relay_endpoints("edge.example:21117,[2001:db8::1]:30117");
+        let mut key = ConnectionKey { expected: "expected", verified: false };
+        let mut request = RequestRelay::default();
+        assert!(!key.permits_relay(&request, &configured));
+        key.check("expected");
+        assert!(key.permits_relay(&request, &[]));
+        request.relay_server = "EDGE.example.".into();
+        assert!(key.permits_relay(&request, &configured));
+        assert!(!key.permits_relay(&request, &[]));
+        for address in ["edge.example:21118", "other.example", "edge.example:0", "127.0.0.1"] {
+            request.relay_server = address.into();
+            assert!(!key.permits_relay(&request, &configured));
+        }
+        request.relay_server = "[2001:db8::1]:30117".into();
+        request.licence_key = "wrong".into();
+        assert!(!key.permits_relay(&request, &configured));
+        request.licence_key.clear();
+        assert!(!key.permits_relay(&request, &configured));
+        request.licence_key = "expected".into();
+        assert!(key.permits_relay(&request, &configured));
+    }
+
+    #[test]
+    fn only_udp_connection_reset_is_ignorable_on_windows() {
+        use std::io::{Error, ErrorKind};
+        assert!(udp_connection_reset(&anyhow!(Error::from(ErrorKind::ConnectionReset))));
+        assert!(!udp_connection_reset(&anyhow!(Error::from(ErrorKind::BrokenPipe))));
+        assert!(!udp_connection_reset(&anyhow!("Connection reset")));
+    }
+
+    #[test]
+    fn punch_history_handles_an_unrepresentable_age() {
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(punch_event_time(epoch + Duration::from_secs(5), Duration::from_secs(5)), epoch);
+        assert_eq!(punch_event_time(epoch, Duration::MAX), epoch);
+    }
+
+    #[tokio::test]
+    async fn non_binary_signalling_frames_yield_before_reading_again() {
+        use hbb_common::futures_util::{stream, FutureExt};
+        use tungstenite::Message;
+        let mut frames = stream::iter([
+            Ok(Message::Text("ignored".into())),
+            Ok(Message::Ping(Vec::new().into())),
+            Ok(Message::Binary(vec![42].into())),
+        ]);
+        let mut next = Box::pin(Reader::next_ws(&mut frames));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert!(next.as_mut().now_or_never().is_none());
+        assert_eq!(&next.await.unwrap().unwrap()[..], &[42]);
+    }
+
+    #[test]
     fn pending_replies_are_bounded_and_cannot_be_claimed_by_another_sender() {
         let pool = RelayPool::default();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
@@ -3450,11 +3578,64 @@ mod tests {
                 }));
                 assert!(controller.claim(pool, ip, &id, &address, Some(true)).is_none());
                 assert!(controller.claim(pool, ip, &id, &address, Some(false)).is_none());
+                if reply == "b.example" {
+                    // A different live selection is a late reply, not an unusable fallback.
+                    assert!(controller.claim(pool, ip, &id, &address, None).is_none());
+                    assert!(controller.claim(pool, ip, &id, selected, None).is_some());
+                    continue;
+                }
                 let (_, attempt) = controller.claim(pool, ip, &id, &address, None).unwrap();
                 assert!(RendezvousServer::direct_fallback(pool, &attempt, address).is_empty());
                 assert!(controller.pending.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn late_active_relay_cannot_claim_another_nodes_pending_punch() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let ip = "192.0.2.20".parse().unwrap();
+        for reply in [None, Some(false)] {
+            for address in ["a.example:21117", "b.example:21117"] {
+                assert!(controller.remember("target", ip, RelayAttempt::Selected {
+                    route: RelayRoute::Native, address: address.into(), uuid: None,
+                }));
+            }
+            assert!(controller.claim(&pool, ip, "target", "a.example", reply).is_some());
+            assert!(controller.claim(&pool, ip, "target", "A.EXAMPLE.:21117", reply).is_none());
+            assert_eq!(controller.pending.len(), 1);
+            let (_, attempt) = controller.claim(&pool, ip, "target", "b.example", reply).unwrap();
+            assert!(matches!(attempt, RelayAttempt::Selected { address, .. } if address == "b.example:21117"));
+        }
+    }
+
+    #[test]
+    fn removed_direct_reply_prefers_its_own_pending_selection_over_a_punch_or_healthy_node() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let ip = "192.0.2.20".parse().unwrap();
+        for address in ["b.example:21117", "a.example:21117"] {
+            assert!(controller.remember("target", ip, RelayAttempt::Selected {
+                route: RelayRoute::Native, address: address.into(), uuid: None,
+            }));
+        }
+        assert!(controller.remember("target", ip, RelayAttempt::Punch(RelayRoute::Native)));
+        let remaining = serde_json::json!({"schema":1,"version":2,"nodes":[{
+            "uid":"00000000-0000-4000-8000-000000000002", "host":"b.example", "port":21117,
+            "group":"default", "native_enabled":true, "native_ws_enabled":false
+        }]});
+        pool.install(&serde_json::from_value(remaining).unwrap()).unwrap();
+        pool.apply_probe(2, vec![true]);
+        let (_, attempt) = controller.claim(&pool, ip, "target", "A.EXAMPLE.", None).unwrap();
+        assert!(matches!(&attempt, RelayAttempt::Selected { address, .. } if address == "a.example:21117"));
+        assert!(RendezvousServer::direct_fallback(&pool, &attempt, "a.example".into()).is_empty());
+        let (_, attempt) = controller.claim(&pool, ip, "target", "unknown.example", None).unwrap();
+        assert!(matches!(attempt, RelayAttempt::Punch(_)));
+        let (_, attempt) = controller.claim(&pool, ip, "target", "b.example", None).unwrap();
+        assert_eq!(RendezvousServer::direct_fallback(&pool, &attempt, "b.example".into()), "b.example:21117");
     }
 
     #[test]

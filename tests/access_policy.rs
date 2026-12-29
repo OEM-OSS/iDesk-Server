@@ -456,6 +456,44 @@ async fn console_aliases_respect_the_priority_of_each_source() {
 }
 
 #[test]
+fn hbbs_preflight_checks_the_effective_listeners_without_starting_them() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bind, port, valid) in [
+        ("::1", "3", true), ("127.0.0.1", "65533", true),
+        ("localhost", "21116", false), ("", "2", false),
+        ("", "65534", false), ("", "not-a-number", false),
+    ] {
+        std::fs::write(dir.path().join(".env"), format!("BIND={bind}\nPORT={port}\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_idesk-utils"))
+            .current_dir(dir.path()).env_clear().args(["check-config", "hbbs"])
+            .env("BIND", "0.0.0.0").env("PORT", "21116").output().unwrap();
+        assert_eq!(out.status.success(), valid, "{bind} {port}");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn managed_server_and_node_roles_cannot_be_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = env!("CARGO_BIN_EXE_idesk-utils");
+    for (program, args) in [
+        (check, &["check-config"][..]),
+        (check, &["check-config", "hbbs"][..]),
+        (check, &["check-config", "hbbr"][..]),
+        (env!("CARGO_BIN_EXE_idesk-hbbr"), &["-p", "0"][..]),
+        (env!("CARGO_BIN_EXE_idesk-hbbs"), &["-p", "0"][..]),
+    ] {
+        let out = Command::new(program).current_dir(dir.path()).env_clear()
+            .env("IDESK_MANAGED_SERVER", "1").env("IDESK_NODE_UID", "node1")
+            .env("IDESK_CONSOLE_URL", "http://127.0.0.1:8080")
+            .env("IDESK_SERVER_SECRET", SECRET).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("IDESK_NODE_"), "{program} {args:?}");
+        assert!(!err.contains(SECRET));
+    }
+}
+
+#[test]
 fn managed_server_checks_file_overrides_in_both_daemons_and_preflight() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(".env");
@@ -742,6 +780,9 @@ async fn unapproved_target_is_refused() {
     let stranger = Peer::register(PORT_TARGET, "tgt-stranger").await;
 
     let mut conn = punch(PORT_TARGET, &key, &stranger.id, "").await;
+    assert_refused(&mut conn, DENY_TARGET, punch_hole_response::Failure::ID_NOT_EXIST).await;
+    // A denied target must produce the same refusal even without a peer record.
+    let mut conn = punch(PORT_TARGET, &key, "tgt-absent", "").await;
     assert_refused(&mut conn, DENY_TARGET, punch_hole_response::Failure::ID_NOT_EXIST).await;
     let mut conn = request_relay(PORT_TARGET, &stranger.id, "").await;
     assert_relay_refused(&mut conn, DENY_TARGET).await;

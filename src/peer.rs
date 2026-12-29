@@ -218,11 +218,20 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> ResultType<Option<LockPeer>> {
-        loop {
+        self.lookup_with_epoch(id, || self.release_epoch.load(Ordering::Acquire)).await
+    }
+
+    async fn lookup_with_epoch(&self, id: &str, mut read_epoch: impl FnMut() -> u64)
+        -> ResultType<Option<LockPeer>>
+    {
+        // A global epoch can change repeatedly under unrelated releases.
+        // Exhaustion is retryable by the caller, never an authoritative miss.
+        const MAX_LOOKUPS: usize = 4;
+        for _ in 0..MAX_LOOKUPS {
             if let Some(peer) = self.get_in_memory(id).await {
                 return Ok(Some(peer));
             }
-            let epoch = self.release_epoch.load(Ordering::Acquire);
+            let epoch = read_epoch();
             let Some(row) = self.db.get_peer(id).await? else {
                 return Ok(None);
             };
@@ -232,6 +241,7 @@ impl PeerMap {
             // A release raced with this read, possibly for a different ID.
             // Retry against the current owner instead of reporting a false miss.
         }
+        hbb_common::bail!("Concurrent peer releases interrupted the lookup")
     }
 
     async fn cache_lookup(&self, id: &str, row: database::Peer, epoch: u64) -> Option<LockPeer> {
@@ -268,8 +278,11 @@ impl PeerMap {
         let deleted = self.db.delete_peer(id).await?;
         let removed = {
             let mut map = self.map.write().await;
-            self.release_epoch.fetch_add(1, Ordering::Release);
-            map.remove(id)
+            let removed = map.remove(id);
+            if deleted || removed.is_some() {
+                self.release_epoch.fetch_add(1, Ordering::Release);
+            }
+            removed
         };
         let mut online = false;
         if let Some(peer) = removed.as_ref() {
@@ -406,6 +419,48 @@ mod tests {
         for value in ["x\ny", "\r", "\0", "\x1b", "\u{2028}", "\u{2029}"] {
             assert_eq!(peer_id_for_log(value), "<invalid>");
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_release_races_end_in_a_retryable_error_not_a_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.sqlite3");
+        let peers = PeerMap::new(path.to_str().unwrap()).await.unwrap();
+        let id = "123456786";
+        let guid = peers.db.insert_peer(id, b"live", &[4; 32], "{}").await.unwrap();
+        let mut attempts = 0;
+        let result = peers.lookup_with_epoch(id, || {
+            attempts += 1;
+            assert!(attempts <= 4);
+            // Model an unrelated effective release after every sample.
+            peers.release_epoch.fetch_add(1, Ordering::AcqRel)
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 4);
+        assert!(!peers.is_in_memory(id).await);
+        let current = peers.get_or(id).await.unwrap();
+        assert_eq!(current.read().await.guid, guid);
+    }
+
+    #[tokio::test]
+    async fn only_effective_releases_invalidate_inflight_peer_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.sqlite3");
+        let peers = PeerMap::new(path.to_str().unwrap()).await.unwrap();
+        let id = "123456784";
+        peers.db.insert_peer(id, b"current", &[3; 32], "{}").await.unwrap();
+        let epoch = peers.release_epoch.load(Ordering::Acquire);
+        let row = peers.db.get_peer(id).await.unwrap().unwrap();
+        for _ in 0..8 {
+            assert_eq!(peers.release("not-registered").await.unwrap(), None);
+        }
+        assert_eq!(peers.release_epoch.load(Ordering::Acquire), epoch);
+        assert!(peers.cache_lookup(id, row, epoch).await.is_some());
+        peers.get_or("123456785").await.unwrap();
+        assert_eq!(peers.release("123456785").await.unwrap(), Some(false));
+        assert_eq!(peers.release_epoch.load(Ordering::Acquire), epoch + 1);
+        assert_eq!(peers.release(id).await.unwrap(), Some(false));
+        assert_eq!(peers.release_epoch.load(Ordering::Acquire), epoch + 2);
     }
 
     #[tokio::test]
