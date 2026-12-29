@@ -93,7 +93,7 @@ impl Node {
             state.reporting = false;
             self.control.supersede();
             self.register_again.notify_one();
-            log::warn!("Relay node: boot superseded, draining existing pairs");
+            log::warn!("Relay node: boot superseded, closing listeners and draining existing pairs before final reporting");
             return INTERVAL;
         }
         if state.binding.lease() != Some(lease) {

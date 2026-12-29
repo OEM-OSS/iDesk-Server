@@ -54,7 +54,11 @@ pub(super) fn instance_uid(dir: &Path) -> ResultType<String> {
         }
         sync_directory(dir)?;
     }
-    let bytes = read_private(&path, 38)?;
+    read_instance(dir)
+}
+
+fn read_instance(dir: &Path) -> ResultType<String> {
+    let bytes = read_private(&dir.join(INSTANCE), 38)?;
     checked_uid(std::str::from_utf8(&bytes)?.trim_end_matches(['\r', '\n']))
 }
 
@@ -64,7 +68,7 @@ fn binding(settings: &Settings, instance: &str) -> String {
     hex(&state.finalize().0)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     schema: u32,
     node_uid: String,
@@ -94,9 +98,28 @@ impl Snapshot {
     }
 
     pub fn load(settings: &Settings, instance: &str) -> ResultType<Option<Self>> {
+        let saved = Self::read_candidate(settings, instance)?;
+        if saved.as_ref().is_some_and(|disk| !disk.is_bound(settings, instance)) {
+            bail!("The saved relay configuration does not match this token");
+        }
+        Ok(saved)
+    }
+
+    pub(super) fn is_bound(&self, settings: &Settings, instance: &str) -> bool {
+        self.token_binding == binding(settings, instance)
+    }
+
+    // Inspect a previous token's snapshot only to compare it across a fresh
+    // registration. It is never a usable configuration without is_bound().
+    pub(super) fn read_candidate(settings: &Settings, instance: &str) -> ResultType<Option<Self>> {
+        if read_instance(&settings.dir)? != instance {
+            bail!("The relay instance changed on disk");
+        }
         let path = settings.dir.join(SNAPSHOT);
-        if !path.try_exists()? {
-            return Ok(None);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
         }
         let data = read_private(&path, MAX_BODY as u64)?;
         let saved: Self = serde_json::from_slice(&data)?;
@@ -104,7 +127,6 @@ impl Snapshot {
             || saved.node_url != settings.url || saved.instance_uid != instance
             || saved.config_version != saved.config.config_version
             || saved.key_fingerprint != fingerprint(&saved.config.public_key)?
-            || saved.token_binding != binding(settings, instance)
         {
             bail!("The saved relay configuration does not match this deployment");
         }
@@ -112,7 +134,8 @@ impl Snapshot {
         Ok(Some(saved))
     }
 
-    pub fn save(&self, dir: &Path) -> ResultType<()> {
+    #[cfg(test)]
+    pub(super) fn save(&self, dir: &Path) -> ResultType<()> {
         Writer::acquire(dir)?.save(self)
     }
 }
@@ -149,7 +172,7 @@ impl<'a> Writer<'a> {
 
     // When a disabled/revoked replacement cannot be written, remove the
     // previous enabled snapshot so a restart cannot silently reopen the node.
-    pub(super) fn discard_stale(&self) {
+    pub(super) fn discard_stale(&self) -> bool {
         let result = match fs::remove_file(self.dir.join(SNAPSHOT)) {
             Ok(()) => sync_directory(self.dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -160,6 +183,7 @@ impl<'a> Writer<'a> {
         } else {
             log::warn!("Relay node: invalidated previous snapshot after failed save");
         }
+        result.is_ok()
     }
 }
 
@@ -255,9 +279,36 @@ mod tests {
             assert_eq!(node.state().denied_generation, 1);
             assert!(!node.superseded());
             assert_eq!(fs::read(&path).unwrap(), before);
-            node.discard_stale();
+            assert!(node.lock_owned_snapshot(&saved.key_fingerprint, u64::MAX).is_none());
             assert_eq!(fs::read(&path).unwrap(), before);
             assert!(!Snapshot::load(&replacement, &uid).unwrap().unwrap().revoked);
+        }
+    }
+
+    #[test]
+    fn denial_cannot_revoke_a_rotated_key_or_newer_version_with_the_same_token() {
+        for change_key in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (settings, instance, saved) = saved_config(&temp);
+            let control = Arc::new(RelayControl::new(true));
+            let node = Node::prepare(settings, None, 21117, "", control.clone()).unwrap();
+            control.apply(&saved.config);
+            let version = saved.config.config_version;
+            let mut next = saved.config;
+            if change_key {
+                next.public_key = base64::encode([8; 32]);
+            } else {
+                next.config_version += 1;
+            }
+            Snapshot::new(&node.settings, &instance, next).unwrap().save(&node.settings.dir).unwrap();
+            let path = node.settings.dir.join(SNAPSHOT);
+            let before = fs::read(&path).unwrap();
+            assert!(node.lock_owned_snapshot(&saved.key_fingerprint, version).is_none());
+            node.deny();
+            assert!(!control.accepting_new_pairs());
+            assert!(node.state().saved.as_ref().unwrap().revoked);
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert!(!Snapshot::load(&node.settings, &instance).unwrap().unwrap().revoked);
         }
     }
 

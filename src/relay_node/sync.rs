@@ -2,7 +2,7 @@
 use super::{
     config::Config,
     heartbeat,
-    snapshot::{Snapshot, MAX_BODY},
+    snapshot::{Snapshot, Writer, MAX_BODY},
     Node,
 };
 use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
@@ -195,7 +195,11 @@ impl Sync {
         match response.status() {
             StatusCode::OK => {
                 let config = read_config(response).await?;
-                self.node.install(config, generation)?;
+                if was_registered {
+                    self.node.install(config, generation)?;
+                } else {
+                    self.node.install_registration(config, generation)?;
+                }
                 self.confirm(was_registered, generation, supported)
             }
             StatusCode::NOT_MODIFIED if was_registered => self.confirm(true, generation, supported),
@@ -268,6 +272,16 @@ async fn read_config(mut response: Response) -> Result<Config, Failure> {
 
 impl Node {
     fn install(&self, config: Config, generation: u64) -> Result<(), Failure> {
+        self.install_config(config, generation, false)
+    }
+
+    // Only an authenticated POST can recover our own known revocation, or
+    // replace the unchanged prior token observed at startup after rotation.
+    fn install_registration(&self, config: Config, generation: u64) -> Result<(), Failure> {
+        self.install_config(config, generation, true)
+    }
+
+    fn install_config(&self, config: Config, generation: u64, registration: bool) -> Result<(), Failure> {
         let next = Snapshot::new(&self.settings, &self.instance, config)
             .map_err(|_| Failure::Invalid)?;
         let mut state = self.state();
@@ -287,34 +301,65 @@ impl Node {
             {
                 return Err(Failure::Invalid);
             }
-            if !current.revoked && current.config == next.config {
-                return Ok(());
+            if current.revoked && !registration {
+                return Err(Failure::Denied);
             }
         }
         if !self.listen.matches(&next.config.listen) {
             // A valid disable must still take effect if the administrator
             // changed the listener as part of the same edit.
             if !next.config.enabled {
-                drop(state);
-                self.deny();
+                self.deny_locked(&mut state);
             }
             return Err(Failure::Restart);
         }
         if !next.config.enabled {
             self.control.pause();
         }
-        if next.save(&self.settings.dir).is_err() {
+        // Never reacquire after a failed lock. A different process may be in
+        // the middle of replacing this volume's configuration.
+        let writer = Writer::acquire(&self.settings.dir).map_err(|_| Failure::Storage)?;
+        let disk = match Snapshot::load(&self.settings, &self.instance) {
+            Ok(disk) => disk,
+            Err(_) if registration && state.saved.is_none()
+                && state.observed.as_ref().is_some_and(|old| !old.is_bound(&self.settings, &self.instance)) =>
+            {
+                Snapshot::read_candidate(&self.settings, &self.instance).map_err(|_| Failure::Denied)?
+            }
+            Err(_) => return Err(Failure::Denied),
+        };
+        // Compare even for an identical GET. A second boot may have committed
+        // a newer (or revoked) snapshot since this request was issued.
+        if disk != state.observed || disk.as_ref().is_some_and(|saved| {
+            saved.key_fingerprint != next.key_fingerprint
+                || saved.config.config_version > next.config.config_version
+                || (saved.config.config_version == next.config.config_version && saved.config != next.config)
+                || (saved.revoked && !registration)
+        }) {
+            return Err(Failure::Denied);
+        }
+        if state.saved.as_ref().is_some_and(|current| !current.revoked && current.config == next.config) {
+            return Ok(());
+        }
+        if writer.save(&next).is_err() {
             if !next.config.enabled {
                 if let Some(current) = &mut state.saved {
                     current.revoked = true;
+                    // Only invalidate the owned enabled snapshot, under this
+                    // same lock. Never discard a previous token's files.
+                    if disk.as_ref().is_some_and(|old| !old.revoked && old.config.enabled)
+                        && writer.discard_stale()
+                    {
+                        state.observed = None;
+                    }
                 }
-                self.discard_stale();
             }
             return Err(Failure::Storage);
         }
         self.control.apply(&next.config);
         log::info!("Relay node: applied configuration version {}, enabled={}",
             next.config.config_version, next.config.enabled);
+        state.observed = Some(next.clone());
         state.saved = Some(next);
         Ok(())
     }
@@ -352,6 +397,158 @@ mod tests {
     }
 
     #[test]
+    fn busy_writer_never_discards_the_live_snapshot_even_for_a_disable() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let mut next = initial_config(&node);
+        node.install(next.clone(), 0).unwrap();
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        let writer = Writer::acquire(&node.settings.dir).unwrap();
+        assert!(matches!(node.install(next.clone(), 0), Err(Failure::Storage)));
+        next.enabled = false;
+        next.config_version += 1;
+        assert!(matches!(node.install(next.clone(), 0), Err(Failure::Storage)));
+        assert!(!node.control.accepting_new_pairs());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!node.state().saved.as_ref().unwrap().revoked);
+        drop(writer);
+        node.install(next.clone(), 0).unwrap();
+        assert_eq!(Snapshot::load(&node.settings, &node.instance).unwrap().unwrap().config, next);
+    }
+
+    #[test]
+    fn save_failure_invalidates_only_an_owned_enabled_snapshot_for_a_disable() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut node = managed_node(&temp);
+        let mut cfg = initial_config(&node);
+        // Leave the first snapshot just under the writer's size limit. The
+        // next valid configuration then fails inside save(), after locking.
+        let initial = Snapshot::new(&node.settings, &node.instance, cfg.clone()).unwrap();
+        let extra = MAX_BODY - serde_json::to_vec(&initial).unwrap().len() - 8;
+        Arc::get_mut(&mut node).unwrap().settings.url.push_str(&"a".repeat(extra));
+        node.install(cfg.clone(), 0).unwrap();
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        cfg.config_version += 1;
+        cfg.name = "n".repeat(100);
+        assert!(matches!(node.install(cfg.clone(), 0), Err(Failure::Storage)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        cfg.enabled = false;
+        assert!(matches!(node.install(cfg, 0), Err(Failure::Storage)));
+        assert!(!node.control.accepting_new_pairs());
+        assert!(node.state().saved.as_ref().unwrap().revoked);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_first_registration_cannot_claim_an_already_taken_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = managed_node(&temp);
+        let other = managed_node(&temp);
+        let mut cfg = initial_config(&first);
+        other.install_registration(cfg.clone(), 0).unwrap();
+        let path = first.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        cfg.config_version += 1;
+        assert!(matches!(first.install_registration(cfg, 0), Err(Failure::Denied)));
+        assert!(first.state().saved.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn external_changes_block_both_inflight_updates_and_subsequent_registrations() {
+        for change in ["newer", "content", "key", "revoked", "token", "instance", "missing", "invalid"] {
+            let temp = tempfile::tempdir().unwrap();
+            let node = managed_node(&temp);
+            let cfg = initial_config(&node);
+            node.install(cfg.clone(), 0).unwrap();
+            let path = node.settings.dir.join("node_snapshot.json");
+            let mut disk = cfg.clone();
+            let mut value = Snapshot::new(&node.settings, &node.instance, disk.clone()).unwrap();
+            match change {
+                "newer" | "content" | "key" => {
+                    match change {
+                        "newer" => disk.config_version += 1,
+                        "content" => disk.enabled = false,
+                        _ => disk.public_key = base64::encode([8; 32]),
+                    }
+                    value = Snapshot::new(&node.settings, &node.instance, disk).unwrap();
+                }
+                "revoked" => value.revoked = true,
+                "token" => {
+                    let other = Settings {
+                        uid: node.settings.uid.clone(), url: node.settings.url.clone(),
+                        dir: node.settings.dir.clone(), token: "b".repeat(48),
+                    };
+                    value = Snapshot::new(&other, &node.instance, disk).unwrap();
+                }
+                "instance" => {
+                    std::fs::write(node.settings.dir.join("instance_uid"),
+                        uuid::Uuid::new_v4().to_string()).unwrap();
+                }
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "invalid" => std::fs::write(&path, b"broken").unwrap(),
+                _ => unreachable!(),
+            }
+            if !matches!(change, "missing" | "invalid" | "instance") {
+                value.save(&node.settings.dir).unwrap();
+            }
+            let before = std::fs::read(&path).ok();
+            assert!(matches!(node.install(cfg.clone(), 0), Err(Failure::Denied)), "{change}");
+            let mut disable = cfg;
+            disable.config_version += 2;
+            disable.enabled = false;
+            assert!(matches!(node.install(disable.clone(), 0), Err(Failure::Denied)), "{change}");
+            node.deny();
+            assert!(matches!(node.install_registration(disable, 1), Err(Failure::Denied)), "{change}");
+            assert_eq!(std::fs::read(path).ok(), before, "{change}");
+        }
+    }
+
+    #[test]
+    fn token_rotation_needs_a_new_registration_and_the_unchanged_original_snapshot() {
+        for replaced in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let first = managed_node(&temp);
+            let mut cfg = initial_config(&first);
+            first.install(cfg.clone(), 0).unwrap();
+            let settings = Settings {
+                uid: first.settings.uid.clone(), url: first.settings.url.clone(),
+                dir: first.settings.dir.clone(), token: "b".repeat(48),
+            };
+            let next = Node::prepare(settings, None, 21117, "", Arc::new(RelayControl::new(true))).unwrap();
+            assert!(next.state().saved.is_none());
+            assert!(matches!(next.install(cfg.clone(), 0), Err(Failure::Denied)));
+            if replaced {
+                cfg.config_version += 1;
+                first.install(cfg.clone(), 0).unwrap();
+                assert!(matches!(next.install_registration(cfg, 0), Err(Failure::Denied)));
+                assert!(Snapshot::load(&first.settings, &first.instance).unwrap().is_some());
+            } else {
+                next.install_registration(cfg.clone(), 0).unwrap();
+                assert!(matches!(first.install(cfg, 0), Err(Failure::Denied)));
+                assert!(Snapshot::load(&next.settings, &next.instance).unwrap().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn restart_only_recovers_a_known_revocation_via_authenticated_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = managed_node(&temp);
+        let cfg = initial_config(&first);
+        first.install(cfg.clone(), 0).unwrap();
+        first.deny();
+        let node = managed_node(&temp);
+        assert!(node.state().saved.as_ref().unwrap().revoked);
+        assert!(matches!(node.install(cfg.clone(), 0), Err(Failure::Denied)));
+        node.install_registration(cfg, 0).unwrap();
+        assert!(node.control.accepting_new_pairs());
+        assert!(!Snapshot::load(&node.settings, &node.instance).unwrap().unwrap().revoked);
+    }
+
+    #[test]
     fn rejected_updates_never_replace_a_good_snapshot_or_reopen_after_denial() {
         let temp = tempfile::tempdir().unwrap();
         let node = managed_node(&temp);
@@ -376,7 +573,9 @@ mod tests {
         assert!(matches!(node.install(update.clone(), 0), Err(Failure::Denied)));
         assert!(load().revoked);
         assert!(!node.control.accepts(1));
-        node.install(update.clone(), 1).unwrap();
+        assert!(matches!(node.install_registration(update.clone(), 0), Err(Failure::Denied)));
+        assert!(matches!(node.install(update.clone(), 1), Err(Failure::Denied)));
+        node.install_registration(update.clone(), 1).unwrap();
         assert!(node.control.accepts(1));
         update.enabled = false;
         update.config_version += 1;
@@ -412,7 +611,8 @@ mod tests {
             .await.unwrap();
         node.report_denied(current);
         assert_eq!(node.state().denied_generation, 1);
-        node.install(cfg, 1).unwrap();
+        assert!(matches!(node.install(cfg.clone(), 1), Err(Failure::Denied)));
+        node.install_registration(cfg, 1).unwrap();
         sync.confirm(false, 1, false).unwrap();
         node.report_denied(current);
         assert!(node.control.accepting_new_pairs());

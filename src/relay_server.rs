@@ -347,23 +347,30 @@ pub async fn start_with_bind(
     if pending_node.is_none() {
         crate::relay_report::start();
     }
-    let listeners = async {
-        loop {
-            let tcp = crate::common::listen_tcp(bind_addr, port).await?;
-            let ws = crate::common::listen_tcp(bind_addr, port2).await?;
-            let console = crate::common::listen_console(bind_addr, port).await?;
-            log::info!("Listening on tcp :{}", port);
-            log::info!("Listening on websocket :{}", port2);
-            if let Some((node, sync)) = pending_node.take() {
-                node.start(sync);
-            }
-            accept_connections(tcp, ws, console, &key, &control).await;
-        }
-    };
     let main_task = async {
+        let mut reporter = None;
+        let listeners = async {
+            loop {
+                let tcp = crate::common::listen_tcp(bind_addr, port).await?;
+                let ws = crate::common::listen_tcp(bind_addr, port2).await?;
+                let console = crate::common::listen_console(bind_addr, port).await?;
+                log::info!("Listening on tcp :{}", port);
+                log::info!("Listening on websocket :{}", port2);
+                if let Some((node, sync)) = pending_node.take() {
+                    reporter = Some(node.start(sync));
+                }
+                accept_connections(tcp, ws, console, &key, &control).await;
+            }
+        };
         io_loop(listeners, &control, &PEERS).await?;
         COUNTERS.wait_for_drain().await;
-        Ok(())
+        if let Some(reporter) = reporter {
+            reporter.finish().await;
+        }
+        // Returning success here would let a process supervisor restart
+        // this boot and displace its replacement. Only the signal arm exits.
+        log::warn!("Relay node: superseded boot drained, waiting for a shutdown signal");
+        std::future::pending::<ResultType<()>>().await
     };
     tokio::select!(
         res = main_task => res,
@@ -684,13 +691,19 @@ async fn handle_connection(
             let _permit = permit;
             let mut stream = stream;
             let mut buffer = [0; 1024];
-            if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
+            let command = async {
+                let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await else { return };
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                     let res = check_cmd(data, &control).await;
                     if let Err(err) = crate::common::write_console_reply(&mut stream, &res).await {
                         log::warn!("Failed to send hbbr console reply: {err}");
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = control.superseded() => {}
+                _ = command => {}
             }
         });
         return;
@@ -727,15 +740,14 @@ async fn make_pair(
             Ok(response)
         };
         let stream = ReadBudget::new(stream);
-        let ws_stream = timeout(
-            5_000,
-            tokio_tungstenite::accept_hdr_async_with_config(
-                stream,
-                callback,
-                Some(relay_ws_config()),
-            ),
-        )
-        .await??;
+        let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
+            stream, callback, Some(relay_ws_config()),
+        );
+        let ws_stream = tokio::select! {
+            biased;
+            _ = handshake.control.superseded() => return Ok(()),
+            result = timeout(5_000, upgrade) => result??,
+        };
         if !handshake.permit.reassign(addr.ip()) {
             return Ok(());
         }
@@ -758,7 +770,12 @@ async fn make_pair_(
     key: &str,
     handshake: Handshake,
 ) {
-    let Ok(Some(Ok(bytes))) = timeout(REQUEST_RELAY_TIMEOUT_MS, stream.recv()).await else { return };
+    let request = tokio::select! {
+        biased;
+        _ = handshake.control.superseded() => return,
+        result = timeout(REQUEST_RELAY_TIMEOUT_MS, stream.recv()) => result,
+    };
+    let Ok(Some(Ok(bytes))) = request else { return };
     let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
     let Some(rendezvous_message::Union::RequestRelay(rf)) = request.union else { return };
     if !key.is_empty() && rf.licence_key != key {
@@ -1291,6 +1308,28 @@ mod tests {
         peers.discard_previous_generation(control.generation.load(Ordering::SeqCst));
         assert!(peers.by_uuid.is_empty() && peers.by_ip.is_empty());
         assert_eq!(counters.waiting_pairs(), 0);
+    }
+
+    #[tokio::test]
+    async fn supersession_interrupts_a_silent_unpaired_handshake() {
+        use hbb_common::futures_util::poll;
+
+        let permits = Quota::new(1, 1);
+        let control = Arc::new(RelayControl::new(true));
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
+        let handshake = Handshake {
+            control: control.clone(), generation: 0,
+            permit: permits.acquire(addr.ip()).unwrap(),
+        };
+        let stream = TestStream { data: None, stalled: false };
+        let waiting = make_pair_(stream, addr, "", handshake);
+        tokio::pin!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        assert_eq!(permits.available_permits(), 0);
+        control.supersede();
+        timeout(1000, waiting).await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
     }
 
     #[tokio::test]

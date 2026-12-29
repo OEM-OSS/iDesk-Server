@@ -28,6 +28,7 @@ use std::{
 };
 
 const EVERY: Duration = Duration::from_secs(5);
+const FINAL_BUDGET: Duration = Duration::from_secs(5);
 /// Reports kept while the console is unreachable. The oldest go first.
 const MAX_PENDING: usize = 5000;
 
@@ -71,14 +72,14 @@ pub fn start() {
     tokio::spawn(run(url, secret, None, None));
 }
 
-pub fn start_node(
+pub(crate) fn start_node(
     url: String,
     token: String,
     instance_uid: String,
     node: Arc<Node>,
-) {
+) -> Worker {
     ON.store(true, Ordering::SeqCst);
-    tokio::spawn(run(url, token, Some(instance_uid), Some(node)));
+    Worker(tokio::spawn(run(url, token, Some(instance_uid), Some(node))))
 }
 
 /// A pair just formed. Whichever side named a device is the controller: the
@@ -136,45 +137,77 @@ fn queue(session: Session) {
     pending.push(session);
 }
 
+pub(crate) struct Worker(tokio::task::JoinHandle<Option<Reporter>>);
+
+struct Reporter {
+    client: reqwest::Client,
+    endpoint: String,
+    secret: String,
+    // Owned outside the cancellable HTTP future. A supersession in the
+    // middle of a batch must not lose closes already taken from PENDING.
+    batch: Vec<Session>,
+}
+
+impl Reporter {
+    async fn send(&self) -> Vec<Outcome> {
+        report::send(&self.client, &self.endpoint, &self.secret, "sessions", &self.batch).await
+    }
+}
+
+impl Worker {
+    /// Only after the last ActivePair guard has dropped, including its close report.
+    pub(crate) async fn finish(self) {
+        ON.store(false, Ordering::SeqCst);
+        self.flush(&PENDING, FINAL_BUDGET).await;
+    }
+
+    async fn flush(mut self, pending: &Mutex<Vec<Session>>, budget: Duration) {
+        let final_send = async {
+            let Ok(Some(mut reporter)) = (&mut self.0).await else {
+                log::warn!("Relay node: session reporter unavailable for final delivery");
+                return;
+            };
+            if let Ok(mut remaining) = pending.lock() {
+                reporter.batch.append(&mut remaining);
+            }
+            // Close rows are self-contained. Replaying an interrupted open
+            // after the replacement has taken over could leave a ghost session.
+            reporter.batch.retain(|row| row.ended_at.is_some());
+            if reporter.batch.is_empty() {
+                return;
+            }
+            // The old boot's headers stay on this client. There is no Node
+            // here to revoke or re-register on a final 401/403.
+            let failed = reporter.send().await.into_iter()
+                .filter(|result| *result != Outcome::Sent).count();
+            if failed > 0 {
+                log::warn!("Relay node: {failed} session closes not acknowledged on final delivery");
+            }
+        };
+        if tokio::time::timeout(budget, final_send).await.is_err() {
+            self.0.abort();
+            log::warn!("Relay node: final session delivery timed out");
+        }
+    }
+}
+
 async fn run(
     url: String,
     secret: String,
     instance_uid: Option<String>,
     node: Option<Arc<Node>>,
-) {
-    // Shutdown must interrupt both backoff and an in-flight batch. Legacy
-    // relays have no managed boot and keep the original lifetime.
-    if let Some(node) = node.as_deref() {
-        if node.superseded() {
-            return;
-        }
-        tokio::select! {
-            biased;
-            _ = node.wait_for_supersession() => {}
-            _ = send_reports(url, secret, instance_uid, Some(node)) => {}
-        }
-    } else {
-        send_reports(url, secret, instance_uid, None).await;
-    }
-}
-
-async fn send_reports(
-    url: String,
-    secret: String,
-    instance_uid: Option<String>,
-    node: Option<&Node>,
-) {
+) -> Option<Reporter> {
     let mut headers = reqwest::header::HeaderMap::new();
     let endpoint = if let Some(uid) = instance_uid {
         let Ok(instance) = reqwest::header::HeaderValue::from_str(&uid) else {
             log::error!("Relay node: invalid instance header");
-            return;
+            return None;
         };
         headers.insert("x-idesk-instance", instance);
-        if let Some(node) = node {
+        if let Some(node) = &node {
             let Ok(boot) = reqwest::header::HeaderValue::from_str(&node.boot_id) else {
                 log::error!("Relay node: invalid boot header");
-                return;
+                return None;
             };
             headers.insert("x-idesk-boot-id", boot);
         }
@@ -186,9 +219,24 @@ async fn send_reports(
         Ok(c) => c,
         Err(err) => {
             log::error!("Console link: no HTTP client: {err}");
-            return;
+            return None;
         }
     };
+    let mut reporter = Reporter { client, endpoint, secret, batch: Vec::new() };
+    if let Some(node) = node.as_deref() {
+        tokio::select! {
+            biased;
+            _ = node.wait_for_supersession() => {}
+            _ = send_reports(&mut reporter, Some(node)) => {}
+        }
+        Some(reporter)
+    } else {
+        send_reports(&mut reporter, None).await;
+        None
+    }
+}
+
+async fn send_reports(reporter: &mut Reporter, node: Option<&Node>) {
     let mut failing = false;
     let mut delay = EVERY;
     loop {
@@ -203,23 +251,25 @@ async fn send_reports(
         } else {
             0
         };
-        let batch = match PENDING.lock() {
+        reporter.batch = match PENDING.lock() {
             Ok(mut p) => std::mem::take(&mut *p),
             Err(_) => continue,
         };
-        if batch.is_empty() {
+        if reporter.batch.is_empty() {
             continue;
         }
-        let results = report::send(&client, &endpoint, &secret, "sessions", &batch).await;
+        let results = reporter.send().await;
         if node.is_some() && results.contains(&Outcome::Denied) {
             if let Some(node) = node {
-                node.report_denied(generation);
+                if !node.superseded() {
+                    node.report_denied(generation);
+                }
             }
             delay = (delay * 2).min(Duration::from_secs(MAX_BACKOFF));
         } else {
             delay = EVERY;
         }
-        let mut kept: Vec<_> = batch
+        let mut kept: Vec<_> = std::mem::take(&mut reporter.batch)
             .into_iter()
             .zip(results)
             .filter_map(|(row, result)| result.retryable().then_some(row))
@@ -274,8 +324,78 @@ mod tests {
         tokio::pin!(worker);
         assert!(poll!(&mut worker).is_pending());
         control.supersede();
-        hbb_common::timeout(1000, worker).await.unwrap();
+        let reporter = hbb_common::timeout(1000, worker).await.unwrap().unwrap();
+        assert!(reporter.batch.is_empty());
         assert_eq!(Arc::strong_count(&node), 1);
+    }
+
+    #[tokio::test]
+    async fn final_delivery_recovers_interrupted_closes_and_skips_open_rows() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use serde_json::Value;
+        use tokio::sync::{mpsc, oneshot};
+
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let app = Router::new().route("/", post(move |Json(body): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let (reply, wait) = oneshot::channel::<StatusCode>();
+                tx.send((body, reply)).unwrap();
+                wait.await.unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+            }
+        }));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let server = axum::Server::from_tcp(listener).unwrap().serve(app.into_make_service());
+        let server = tokio::spawn(server);
+        let row = Session {
+            uuid: "interrupted".into(), id: "123456789".into(), conn_type: 0,
+            controller_ip: "192.0.2.1".into(), device_ip: "192.0.2.2".into(),
+            started_at: 10, ended_at: Some(11), bytes: 42,
+        };
+        let reporter = Reporter {
+            client: crate::common::console_client(&endpoint, Default::default()).unwrap(),
+            endpoint, secret: "test-token".into(), batch: vec![row.clone()],
+        };
+        let mut sending = Box::pin(reporter.send());
+        let (first, _withheld) = tokio::select! {
+            _ = &mut sending => panic!("first request should still be in flight"),
+            req = hbb_common::timeout(2000, requests.recv()) => req.unwrap().unwrap(),
+        };
+        assert_eq!(first["sessions"][0]["uuid"], "interrupted");
+        drop(sending);
+        let pending = Mutex::new(vec![
+            Session { uuid: "last".into(), ended_at: None, bytes: 0, ..row.clone() },
+            Session { uuid: "last".into(), ended_at: Some(12), bytes: 73, ..row },
+        ]);
+        let worker = Worker(tokio::spawn(async move { Some(reporter) }));
+        let deny = async {
+            let (body, reply) = hbb_common::timeout(2000, requests.recv()).await.unwrap().unwrap();
+            reply.send(StatusCode::FORBIDDEN).unwrap();
+            body
+        };
+        let (_, body) = tokio::join!(worker.flush(&pending, FINAL_BUDGET), deny);
+        let sessions = body["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0], first["sessions"][0]);
+        assert_eq!(sessions[1]["uuid"], "last");
+        assert_eq!(sessions[1]["ended_at"], 12);
+        assert_eq!(sessions[1]["bytes"], 73);
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn final_budget_also_bounds_a_stuck_worker_and_cancels_it() {
+        let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+        let worker = Worker(tokio::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        }));
+        let pending = Mutex::new(Vec::new());
+        hbb_common::timeout(1000, worker.flush(&pending, Duration::from_millis(10))).await.unwrap();
+        assert!(hbb_common::timeout(1000, dropped).await.unwrap().is_err());
     }
 
     #[test]

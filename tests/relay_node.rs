@@ -49,10 +49,12 @@ struct Console {
     status: StatusCode,
     body: Value,
     registrations: Vec<Value>,
+    polls: usize,
     applied: Option<u64>,
     reports: Vec<Value>,
     deny_reports: bool,
     heartbeat_enabled: bool,
+    supersede: bool,
     boots: Vec<String>,
     heartbeats: Vec<(usize, Value)>,
 }
@@ -97,6 +99,7 @@ async fn poll(
     if !authenticated(&headers, &c, false) {
         return (StatusCode::FORBIDDEN, HeaderMap::new(), Json(Value::Null));
     }
+    c.polls += 1;
     c.applied = headers.get("x-idesk-applied-version")
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     configuration(&c)
@@ -104,21 +107,25 @@ async fn poll(
 
 async fn heartbeat(
     Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let mut c = state.lock().unwrap();
+    let mut out = HeaderMap::new();
     let fingerprint: String = sodiumoxide::crypto::hash::sha256::hash(&[7; 32])
         .0.iter().map(|b| format!("{b:02x}")).collect();
     if !authenticated(&headers, &c, false)
         || headers.get("x-idesk-key-fingerprint").and_then(|v| v.to_str().ok()) != Some(fingerprint.as_str())
     {
-        return (StatusCode::UNAUTHORIZED, Json(Value::Null));
+        return (StatusCode::UNAUTHORIZED, out, Json(Value::Null));
     }
     let registrations = c.registrations.len();
     c.heartbeats.push((registrations, body));
-    if c.heartbeats.len() == 1 {
-        return (StatusCode::CONFLICT, Json(Value::Null));
+    if c.supersede {
+        out.insert("x-idesk-boot-superseded", HeaderValue::from_static("1"));
     }
-    (StatusCode::OK, Json(json!({"accepted":true, "interval_seconds":10})))
+    if c.supersede || c.heartbeats.len() == 1 {
+        return (StatusCode::CONFLICT, out, Json(Value::Null));
+    }
+    (StatusCode::OK, out, Json(json!({"accepted":true, "interval_seconds":10})))
 }
 
 async fn report(
@@ -143,9 +150,9 @@ async fn report(
 
 fn console(body: Value) -> (String, State) {
     let state = Arc::new(Mutex::new(Console {
-        status: StatusCode::OK, body, registrations: Vec::new(), applied: None,
+        status: StatusCode::OK, body, registrations: Vec::new(), polls: 0, applied: None,
         reports: Vec::new(), deny_reports: false,
-        heartbeat_enabled: false, boots: Vec::new(), heartbeats: Vec::new(),
+        heartbeat_enabled: false, supersede: false, boots: Vec::new(), heartbeats: Vec::new(),
     }));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/desk", listener.local_addr().unwrap());
@@ -391,6 +398,82 @@ async fn heartbeat_requires_registration_and_conflict_wakes_a_slow_config_poller
         assert_eq!(sample["forwarded_bytes_total"], "0");
     }
     assert!(c.heartbeats[1].1["seq"].as_u64().unwrap() > c.heartbeats[0].1["seq"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn superseded_boot_drains_reports_and_stays_idle_until_signalled() {
+    let port = 31576;
+    let dir = fixture();
+    let root = dir.path();
+    let (url, state) = console(config(port, 1, true, 512));
+    let mut relay = start(root, &url, port);
+    listening(port).await;
+    let mut a = join(port, "drain", "").await;
+    let mut b = join(port, "drain", "123456789").await;
+    transfer(&mut a, &mut b).await;
+    // Negotiate heartbeats only after the pair has actually exchanged data.
+    {
+        let mut c = state.lock().unwrap();
+        c.heartbeat_enabled = true;
+        c.supersede = true;
+    }
+    until(|| !state.lock().unwrap().heartbeats.is_empty()).await;
+    timeout(Duration::from_secs(3), async {
+        for target in [port, port + 2] {
+            while TcpStream::connect(("127.0.0.1", target)).await.is_ok() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }).await.expect("superseded boot still listening");
+    transfer(&mut b, &mut a).await;
+    let path = root.join("data/node_snapshot.json");
+    let before = fs::read(&path).unwrap();
+    {
+        let mut c = state.lock().unwrap();
+        assert_eq!(c.heartbeats[0].1["active_pairs"], 1);
+        assert_eq!(c.heartbeats[0].1["boot_id"], c.boots[0]);
+        c.reports.clear();
+        c.deny_reports = true;
+    }
+    drop((a, b));
+    // The mock accepts the request only with the original instance and boot.
+    timeout(Duration::from_secs(6), async {
+        while state.lock().unwrap().reports.is_empty() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("missing final close");
+    let polls = state.lock().unwrap().polls;
+    sleep(Duration::from_millis(1400)).await; // one full config interval plus jitter
+    {
+        let c = state.lock().unwrap();
+        assert_eq!(c.reports.len(), 1);
+        let rows = c.reports[0]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uuid"], "drain");
+        assert!(rows[0]["ended_at"].is_u64());
+        assert_eq!(rows[0]["bytes"], 64);
+        assert_eq!(c.polls, polls);
+        assert_eq!(c.registrations.len(), 2);
+        assert_eq!(c.heartbeats.len(), 1);
+    }
+    assert_eq!(fs::read(path).unwrap(), before, "final 401 must not revoke shared state");
+    assert!(relay.0.try_wait().unwrap().is_none(), "supervisor would restart this boot");
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(relay.0.id()).unwrap();
+        assert!(pid > 0);
+        // SAFETY: Relay still owns this child and has not reaped it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = relay.0.try_wait().unwrap() {
+                    break status;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("idle relay ignored SIGTERM");
+        assert!(status.success());
+    }
 }
 
 #[tokio::test]

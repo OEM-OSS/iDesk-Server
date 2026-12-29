@@ -20,6 +20,9 @@ use std::{
 
 struct Current {
     saved: Option<Snapshot>,
+    // Exact last observation at startup or after our own successful writes.
+    // Local pause/revocation alone does not establish ownership on disk.
+    observed: Option<Snapshot>,
     // A report can revoke the token while a configuration GET is in flight.
     // A reply from before that rejection may never reopen the gate.
     denied_generation: u64,
@@ -58,8 +61,15 @@ impl Node {
             host: bind,
             port,
         };
-        let saved = match Snapshot::load(&settings, &instance) {
-            Ok(Some(mut saved)) if pinned.as_ref().map_or(true, |pin| pin == &saved.key_fingerprint) => {
+        let observed = Snapshot::read_candidate(&settings, &instance).unwrap_or_else(|_| {
+            log::warn!("Relay node: cannot verify snapshot, waiting for online registration");
+            None
+        });
+        let saved = match observed.as_ref() {
+            Some(disk) if disk.is_bound(&settings, &instance)
+                && pinned.as_ref().map_or(true, |pin| pin == &disk.key_fingerprint) =>
+            {
+                let mut saved = disk.clone();
                 pinned = Some(saved.key_fingerprint.clone());
                 if !listen.matches(&saved.config.listen) {
                     log::warn!("Relay node: saved listener does not match this deployment");
@@ -67,7 +77,7 @@ impl Node {
                 }
                 Some(saved)
             }
-            Ok(None) => None,
+            None => None,
             _ => {
                 log::warn!("Relay node: unusable snapshot, waiting for online registration");
                 None
@@ -84,6 +94,7 @@ impl Node {
             pinned,
             current: Mutex::new(Current {
                 saved,
+                observed,
                 denied_generation: 0,
                 registration: 0,
                 reporting: false,
@@ -134,36 +145,37 @@ impl Node {
         log::warn!("Relay node: access denied, new pairs paused");
         let Some(saved) = current.saved.as_mut() else { return };
         saved.revoked = true;
-        let Some((writer, mut disk)) = self.lock_owned_snapshot() else { return };
-        if disk.revoked {
+        let Some((writer, mut disk)) = self.lock_owned_snapshot(
+            &saved.key_fingerprint, saved.config.config_version,
+        ) else { return };
+        if disk.revoked || current.observed.as_ref() != Some(&disk) {
             return;
         }
         disk.revoked = true;
-        if writer.save(&disk).is_err() {
-            writer.discard_stale();
+        if writer.save(&disk).is_ok() {
+            current.observed = Some(disk);
+        } else if writer.discard_stale() {
+            current.observed = None;
         }
     }
 
     // An ordinary denial can arrive after the volume was reused by a new
     // token or instance. Never trust the old in-memory copy for disk writes.
-    fn lock_owned_snapshot(&self) -> Option<(snapshot::Writer<'_>, Snapshot)> {
+    fn lock_owned_snapshot(
+        &self, expected_fingerprint: &str, expected_version: u64,
+    ) -> Option<(snapshot::Writer<'_>, Snapshot)> {
         let Ok(writer) = snapshot::Writer::acquire(&self.settings.dir) else {
             log::error!("Relay node: cannot lock snapshot, check storage before restart");
             return None;
         };
         match Snapshot::load(&self.settings, &self.instance) {
-            Ok(Some(disk)) => Some((writer, disk)),
+            Ok(Some(disk)) if disk.key_fingerprint == expected_fingerprint
+                && disk.config.config_version <= expected_version => Some((writer, disk)),
             Ok(None) => None,
-            Err(_) => {
+            _ => {
                 log::warn!("Relay node: cannot verify ownership, leaving snapshot untouched");
                 None
             }
-        }
-    }
-
-    fn discard_stale(&self) {
-        if let Some((writer, _)) = self.lock_owned_snapshot() {
-            writer.discard_stale();
         }
     }
 
@@ -194,14 +206,21 @@ impl Node {
             .context("Relay node has no validated service identity")
     }
 
-    pub(crate) fn start(self: Arc<Self>, sync: sync::Sync) {
-        crate::relay_report::start_node(
+    pub(crate) fn start(self: Arc<Self>, sync: sync::Sync) -> crate::relay_report::Worker {
+        let worker = crate::relay_report::start_node(
             self.settings.url.clone(),
             self.settings.token.clone(),
             self.instance.clone(),
-            self,
+            self.clone(),
         );
-        tokio::spawn(sync.run());
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = self.wait_for_supersession() => {}
+                _ = sync.run() => {}
+            }
+        });
+        worker
     }
 }
 
