@@ -65,7 +65,7 @@ use hbb_common::{
 use ipnetwork::Ipv4Network;
 use sodiumoxide::crypto::{box_, sign};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::Arc,
@@ -454,8 +454,59 @@ impl LegacyRelayPool {
     }
 }
 
-// This state belongs to a single signalling connection. A transport key
-// exchange or a successful request from the same IP is not a licence check.
+// Native clients reconnect without a licence key after a failed direct path.
+// Publish this grant only once the authenticated punch is queued for the peer.
+struct RelayGrant {
+    source: IpAddr,
+    target: String,
+    offered: String,
+}
+
+struct PunchForward {
+    endpoint: SocketAddr,
+    attempt: RelayAttempt,
+    grant: Option<RelayGrant>,
+}
+
+const RELAY_GRANT_TTL: Duration = Duration::from_secs(60);
+const MAX_RELAY_GRANTS: usize = 4096;
+
+#[derive(Default)]
+struct RelayGrants {
+    entries: HashMap<(IpAddr, String), (Instant, String)>,
+    // One expiry per entry, even when a controller repeatedly punches the same ID.
+    issued: BTreeSet<(Instant, (IpAddr, String))>,
+}
+
+impl RelayGrants {
+    fn prune(&mut self, now: Instant) {
+        while let Some((at, _)) = self.issued.first() {
+            if self.entries.len() <= MAX_RELAY_GRANTS && now.duration_since(*at) < RELAY_GRANT_TTL {
+                break;
+            }
+            if let Some((_, key)) = self.issued.pop_first() {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn issue(&mut self, grant: RelayGrant, now: Instant) {
+        let key = (norm_ip(grant.source), grant.target);
+        if let Some((previous, _)) = self.entries.insert(key.clone(), (now, grant.offered)) {
+            self.issued.remove(&(previous, key.clone()));
+        }
+        self.issued.insert((now, key));
+        self.prune(now);
+    }
+
+    fn offered(&self, source: IpAddr, target: &str, now: Instant) -> Option<&str> {
+        self.entries.get(&(norm_ip(source), target.to_owned()))
+            .filter(|(at, _)| now.duration_since(*at) < RELAY_GRANT_TTL)
+            .map(|(_, relay)| relay.as_str())
+    }
+}
+
+// A grant for one peer never marks the connection verified for other peers.
 struct ConnectionKey<'a> {
     expected: &'a str,
     verified: bool,
@@ -466,14 +517,27 @@ impl ConnectionKey<'_> {
         self.verified = !self.expected.is_empty() && self.expected == supplied;
     }
 
-    fn permits_relay(&mut self, request: &RequestRelay, configured: &[String]) -> bool {
-        // A fresh relay connection may carry its own key. A retry may
-        // omit it only if this connection has already proved possession.
+    fn permits_relay(
+        &mut self,
+        request: &RequestRelay,
+        configured: &[String],
+        offered: Option<&str>,
+    ) -> bool {
         if !request.licence_key.is_empty() {
             self.check(&request.licence_key);
+            if !self.verified {
+                return false;
+            }
+        } else if !self.verified && offered.is_none() {
+            return false;
         }
-        self.verified && (request.relay_server.is_empty()
-            || configured.iter().any(|entry| same_endpoint(entry, &request.relay_server)))
+
+        let address = &request.relay_server;
+        address.is_empty()
+            || configured.iter().any(|entry| same_endpoint(entry, address))
+            || offered.is_some_and(|relay| {
+                (configured.is_empty() && relay.is_empty()) || same_endpoint(relay, address)
+            })
     }
 }
 
@@ -580,6 +644,7 @@ pub struct RendezvousServer {
     webrtc: Arc<Mutex<Routes<Connection>>>,
     /// Controller connections granted UDP punching or IPv6; see `crate::punch`.
     punches: Arc<std::sync::Mutex<Punches>>,
+    relay_grants: Arc<std::sync::Mutex<RelayGrants>>,
     registration_locks: RegistrationLocks,
     pm: PeerMap,
     tx: Sender,
@@ -702,6 +767,7 @@ impl RendezvousServer {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
             webrtc: Default::default(),
             punches: Default::default(),
+            relay_grants: Default::default(),
             registration_locks: Default::default(),
             pm,
             tx: tx.clone(),
@@ -845,6 +911,9 @@ impl RendezvousServer {
         loop {
             tokio::select! {
                 _ = timer_prune.tick() => {
+                    if self.inner.standalone_key {
+                        self.relay_grants.lock().unwrap().prune(Instant::now());
+                    }
                     let pm = self.pm.clone();
                     tokio::spawn(async move { pm.prune().await });
                 }
@@ -1287,7 +1356,9 @@ impl RendezvousServer {
                     }
                     if self.inner.standalone_key {
                         let configured = self.relays().configured.clone();
-                        if !key.permits_relay(&rf, &configured) {
+                        let offered = self.relay_grants.lock().unwrap()
+                            .offered(peer_ip, &rf.id, Instant::now()).map(str::to_owned);
+                        if !key.permits_relay(&rf, &configured, offered.as_deref()) {
                             Self::send_to_sink(sink, Self::relay_refusal(NO_RELAY)).await;
                             return TcpActivity::Complete;
                         }
@@ -1628,7 +1699,7 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
         transport: Transport,
-    ) -> ResultType<(RendezvousMessage, Option<(SocketAddr, RelayAttempt)>)> {
+    ) -> ResultType<(RendezvousMessage, Option<PunchForward>)> {
         let ws = transport != Transport::Native;
         let mut ph = ph;
         let webrtc_offer = std::mem::take(&mut ph.webrtc_sdp_offer);
@@ -1745,6 +1816,12 @@ impl RendezvousServer {
                 None if relay_forced && peer_is_lan => self.inner.local_ip.clone(),
                 None => self.get_relay_server(addr.ip(), peer_addr.ip()),
             };
+            let grant = (self.inner.standalone_key && !key.is_empty() && ph.licence_key == key)
+                .then(|| RelayGrant {
+                    source: peer_ip,
+                    target: id.clone(),
+                    offered: relay_server.clone(),
+                });
             if relay_forced {
                 ph.nat_type = NatType::SYMMETRIC.into();
             }
@@ -1801,7 +1878,7 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             }
-            Ok((msg_out, Some((peer_addr, attempt))))
+            Ok((msg_out, Some(PunchForward { endpoint: peer_addr, attempt, grant })))
         } else {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
@@ -2183,7 +2260,7 @@ impl RendezvousServer {
         let (msg, to_addr) = self
             .handle_punch_hole_request(addr, peer_ip, ph, key, transport)
             .await?;
-        let Some((endpoint, attempt)) = to_addr else {
+        let Some(PunchForward { endpoint, attempt, grant }) = to_addr else {
             let secure = sink.as_ref().is_some_and(Sink::is_secure);
             let activity = TcpActivity::negative_lookup(secure, &target, &msg);
             Self::send_to_sink(sink, msg).await;
@@ -2204,6 +2281,9 @@ impl RendezvousServer {
             }
         }
         self.send_to_peer(&target, endpoint.ip(), msg).await?;
+        if let Some(grant) = grant {
+            self.relay_grants.lock().unwrap().issue(grant, Instant::now());
+        }
         Ok(TcpActivity::Refresh)
     }
 
@@ -2220,7 +2300,7 @@ impl RendezvousServer {
         self.tx.send(Data::Msg(
             msg.into(),
             match to_addr {
-                Some((addr, _)) => addr,
+                Some(forward) => forward.endpoint,
                 None => addr,
             },
         ))?;
@@ -3444,23 +3524,83 @@ mod tests {
         let configured = relay_endpoints("edge.example:21117,[2001:db8::1]:30117");
         let mut key = ConnectionKey { expected: "expected", verified: false };
         let mut request = RequestRelay::default();
-        assert!(!key.permits_relay(&request, &configured));
+        assert!(!key.permits_relay(&request, &configured, None));
         key.check("expected");
-        assert!(key.permits_relay(&request, &[]));
+        assert!(key.permits_relay(&request, &[], None));
         request.relay_server = "EDGE.example.".into();
-        assert!(key.permits_relay(&request, &configured));
-        assert!(!key.permits_relay(&request, &[]));
+        assert!(key.permits_relay(&request, &configured, None));
+        assert!(!key.permits_relay(&request, &[], None));
         for address in ["edge.example:21118", "other.example", "edge.example:0", "127.0.0.1"] {
             request.relay_server = address.into();
-            assert!(!key.permits_relay(&request, &configured));
+            assert!(!key.permits_relay(&request, &configured, None));
         }
         request.relay_server = "[2001:db8::1]:30117".into();
         request.licence_key = "wrong".into();
-        assert!(!key.permits_relay(&request, &configured));
+        assert!(!key.permits_relay(&request, &configured, None));
         request.licence_key.clear();
-        assert!(!key.permits_relay(&request, &configured));
+        assert!(!key.permits_relay(&request, &configured, None));
         request.licence_key = "expected".into();
-        assert!(key.permits_relay(&request, &configured));
+        assert!(key.permits_relay(&request, &configured, None));
+    }
+
+    #[test]
+    fn forwarded_punch_grants_only_the_same_source_and_peer_until_expiry() {
+        let now = Instant::now();
+        let source: IpAddr = "192.0.2.8".parse().unwrap();
+        let mapped = "::ffff:192.0.2.8".parse().unwrap();
+        let mut grants = RelayGrants::default();
+        grants.issue(RelayGrant {
+            source: mapped,
+            target: "123456".into(),
+            offered: "10.1.0.1".into(),
+        }, now);
+        let configured = relay_endpoints("edge.example");
+        let mut key = ConnectionKey { expected: "expected", verified: false };
+        let mut request = RequestRelay {
+            id: "123456".into(), relay_server: "10.1.0.1:21117".into(), ..Default::default()
+        };
+        let offered = grants.offered(source, &request.id, now + Duration::from_secs(59));
+        assert!(key.permits_relay(&request, &configured, offered));
+        assert!(!key.verified);
+        assert!(grants.offered(source, "123457", now).is_none());
+        assert!(grants.offered("192.0.2.9".parse().unwrap(), &request.id, now).is_none());
+        request.relay_server = "10.1.0.2".into();
+        assert!(!key.permits_relay(&request, &configured, offered));
+        request.relay_server = "edge.example".into();
+        request.licence_key = "wrong".into();
+        assert!(!key.permits_relay(&request, &configured, offered));
+        request.licence_key.clear();
+        let expired = grants.offered(mapped, &request.id, now + RELAY_GRANT_TTL);
+        assert!(!key.permits_relay(&request, &configured, expired));
+        grants.prune(now + RELAY_GRANT_TTL);
+        assert!(grants.entries.is_empty() && grants.issued.is_empty());
+    }
+
+    #[test]
+    fn standalone_grants_replace_old_routes_and_bound_both_indexes() {
+        let now = Instant::now();
+        let source = "198.51.100.4".parse().unwrap();
+        let mut grants = RelayGrants::default();
+        let grant = |target: &str, relay: &str| RelayGrant {
+            source, target: target.into(), offered: relay.into(),
+        };
+        grants.issue(grant("123456", "old.example"), now);
+        let later = now + Duration::from_secs(1);
+        grants.issue(grant("123456", ""), later);
+        assert_eq!(grants.issued.len(), 1);
+        let mut key = ConnectionKey { expected: "key", verified: false };
+        let request = RequestRelay { relay_server: "fallback.example".into(), ..Default::default() };
+        let offered = grants.offered(source, "123456", now + RELAY_GRANT_TTL);
+        assert_eq!(offered, Some(""));
+        assert!(key.permits_relay(&request, &[], offered));
+        assert!(!key.permits_relay(&request, &["different.example".into()], offered));
+        assert!(!key.permits_relay(&request, &[], None));
+        for id in 0..MAX_RELAY_GRANTS {
+            grants.issue(grant(&id.to_string(), ""), later + Duration::from_secs(1));
+        }
+        assert_eq!(grants.entries.len(), MAX_RELAY_GRANTS);
+        assert_eq!(grants.issued.len(), MAX_RELAY_GRANTS);
+        assert!(!grants.entries.contains_key(&(source, "123456".into())));
     }
 
     #[test]

@@ -634,36 +634,162 @@ async fn unmanaged_hints_and_wrong_source_local_address_do_not_break_a_valid_pun
     assert!(recv(&mut controller).await.punch_hole_response().is_local());
 }
 
+fn standalone_relay(id: &str, key: &str, endpoint: &str) -> RendezvousMessage {
+    let mut msg = RendezvousMessage::new();
+    msg.set_request_relay(RequestRelay {
+        id: id.to_owned(),
+        uuid: "session-relay".into(),
+        licence_key: key.to_owned(),
+        relay_server: endpoint.to_owned(),
+        ..Default::default()
+    });
+    msg
+}
+
+fn assert_relay_denied(reply: RendezvousMessage) {
+    assert_eq!(
+        reply.relay_response().refuse_reason,
+        "No relay server is available. Please try again later."
+    );
+}
+
 #[tokio::test]
-async fn standalone_relay_key_is_bound_to_the_signalling_connection() {
+async fn standalone_native_fallback_reuses_the_punch_offer_on_a_new_tcp_connection() {
+    let id = "123456771";
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["-r", "relay.example"], "relay.example", "RELAY.example.:21117"),
+        // A LAN target receives LOCAL_IP even with a public -r configured.
+        (&["-r", "relay.example", "--mask", "198.51.100.0/24"], "198.51.100.8", "198.51.100.8:21117"),
+        // With no advertised endpoint a native client may supply its own.
+        (&[], "", "manual.example:21117"),
+    ];
+    for &(args, offered, endpoint) in cases {
+        let server = Server::start_with(
+            "127.0.0.0/8,::1/128", args, &[("LOCAL_IP", "198.51.100.8")],
+        ).await;
+        let mut target = server.ws_ip("198.51.100.34").await;
+        register(&mut target, id).await;
+        let mut isolated = Native::connect(&server, true).await;
+        isolated.send(standalone_relay(id, "", endpoint)).await;
+        assert_relay_denied(isolated.recv().await);
+
+        // The first connection completes the punch exchange, then goes away.
+        let mut first = Native::connect(&server, true).await;
+        let mut request = punch(id, &server.key);
+        if let Some(rendezvous_message::Union::PunchHoleRequest(ph)) = request.union.as_mut() {
+            ph.version = "1.5.5".into();
+        }
+        first.send(request).await;
+        let forwarded = recv(&mut target).await;
+        assert!(forwarded.has_punch_hole());
+        assert_eq!(forwarded.punch_hole().relay_server, offered);
+        // Without -r the device can return its locally derived relay.
+        let returned = if offered.is_empty() { endpoint } else { offered };
+        let mut reply = RendezvousMessage::new();
+        reply.set_punch_hole_sent(PunchHoleSent {
+            id: id.into(),
+            socket_addr: forwarded.punch_hole().socket_addr.clone(),
+            relay_server: returned.into(),
+            ..Default::default()
+        });
+        send(&mut target, reply).await;
+        let response = first.recv().await;
+        assert!(response.has_punch_hole_response());
+        assert_eq!(response.punch_hole_response().relay_server, returned);
+        drop(first);
+
+        let mut wrong = Native::connect(&server, true).await;
+        wrong.send(standalone_relay(id, "incorrect", endpoint)).await;
+        assert_relay_denied(wrong.recv().await);
+        if !offered.is_empty() {
+            let mut redirected = Native::connect(&server, true).await;
+            redirected.send(standalone_relay(id, "", "other.example")).await;
+            assert_relay_denied(redirected.recv().await);
+        }
+        // A failed direct dial, then a retry, both omit the licence key.
+        for (address, encrypted) in [(endpoint, false), ("", true)] {
+            let mut fallback = Native::connect(&server, encrypted).await;
+            fallback.send(standalone_relay(id, "", address)).await;
+            let forwarded = recv(&mut target).await;
+            assert!(forwarded.has_request_relay());
+            let relay = forwarded.request_relay();
+            assert_eq!(relay.id, id);
+            assert_eq!(relay.relay_server, address);
+            assert!(relay.licence_key.is_empty());
+            let mut ack = RendezvousMessage::new();
+            ack.set_relay_response(RelayResponse {
+                socket_addr: relay.socket_addr.clone(),
+                ..Default::default()
+            });
+            send(&mut target, ack).await;
+            let ack = fallback.recv().await;
+            assert!(ack.has_relay_response());
+            assert!(ack.relay_response().refuse_reason.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_punches_and_explicit_relay_keys_do_not_authorize_another_connection() {
+    let server = Server::start_with("127.0.0.0/8,::1/128", &["-r", "relay.example"], &[]).await;
+    let id = "123456772";
+    let mut missing = Native::connect(&server, true).await;
+    missing.send(punch(id, &server.key)).await;
+    assert_eq!(
+        missing.recv().await.punch_hole_response().failure.enum_value(),
+        Ok(punch_hole_response::Failure::ID_NOT_EXIST)
+    );
+    let mut target = server.ws_ip("198.51.100.34").await;
+    register(&mut target, id).await;
+    let mut wrong = Native::connect(&server, true).await;
+    wrong.send(punch(id, "incorrect")).await;
+    assert_eq!(
+        wrong.recv().await.punch_hole_response().failure.enum_value(),
+        Ok(punch_hole_response::Failure::LICENSE_MISMATCH)
+    );
+    let mut isolated = Native::connect(&server, true).await;
+    isolated.send(standalone_relay(id, "", "relay.example")).await;
+    assert_relay_denied(isolated.recv().await);
+
+    // A correct RequestRelay proves this socket only. It is not a punch.
+    let mut verified = Native::connect(&server, true).await;
+    for key in [server.key.as_str(), ""] {
+        verified.send(standalone_relay(id, key, "relay.example")).await;
+        assert!(recv(&mut target).await.has_request_relay());
+    }
+    let mut other = Native::connect(&server, true).await;
+    other.send(standalone_relay(id, "", "")).await;
+    assert_relay_denied(other.recv().await);
+}
+
+#[tokio::test]
+async fn standalone_ws_fallback_is_bound_to_the_effective_ip_and_target() {
     let server = Server::start_with("127.0.0.0/8,::1/128", &["-r", "relay.example"], &[]).await;
     let mut target = server.ws_ip("198.51.100.34").await;
     register(&mut target, "123456771").await;
+    let mut second = server.ws_ip("198.51.100.34").await;
+    register(&mut second, "123456772").await;
     let mut controller = server.ws_ip("198.51.100.35").await;
     send(&mut controller, punch("123456771", &server.key)).await;
     assert!(recv(&mut target).await.has_punch_hole());
-    let request = |key: &str, endpoint: &str| {
-        let mut msg = RendezvousMessage::new();
-        msg.set_request_relay(RequestRelay {
-            id: "123456771".into(),
-            uuid: "session-relay".into(),
-            licence_key: key.to_owned(),
-            relay_server: endpoint.to_owned(),
-            ..Default::default()
-        });
-        msg
-    };
+    for (ip, id) in [("198.51.100.36", "123456771"), ("198.51.100.35", "123456772")] {
+        let mut other = server.ws_ip(ip).await;
+        send(&mut other, standalone_relay(id, "", "relay.example")).await;
+        assert_relay_denied(recv(&mut other).await);
+    }
     for (key, address) in [
-        ("", "relay.example"),
         ("incorrect", "relay.example"),
         (server.key.as_str(), "relay.example:21118"),
         (server.key.as_str(), "other.example"),
     ] {
         let mut other = server.ws_ip("198.51.100.35").await;
-        send(&mut other, request(key, address)).await;
-        assert!(!recv(&mut other).await.relay_response().refuse_reason.is_empty());
+        send(&mut other, standalone_relay("123456771", key, address)).await;
+        assert_relay_denied(recv(&mut other).await);
     }
-    send(&mut controller, request("", "RELAY.example.:21117")).await;
+    let mut retry = server.ws_ip("198.51.100.35").await;
+    send(&mut retry, standalone_relay("123456771", "", "relay.example")).await;
+    assert!(recv(&mut target).await.has_request_relay());
+    send(&mut controller, standalone_relay("123456771", "", "RELAY.example.:21117")).await;
     let forwarded = recv(&mut target).await;
     assert!(forwarded.has_request_relay());
     assert_eq!(forwarded.request_relay().relay_server, "RELAY.example.:21117");
