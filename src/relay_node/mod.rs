@@ -28,6 +28,9 @@ struct Current {
     denied_generation: u64,
     registration: u64,
     reporting: bool,
+    // Once another writer changes the volume, only a fresh process can
+    // establish a new observation. A disk conflict is not a token revocation.
+    ownership_conflict: bool,
     // Process-local only. A replacement boot may already own this same volume.
     superseded: bool,
     // Ephemeral: a saved configuration never authorizes a heartbeat.
@@ -98,6 +101,7 @@ impl Node {
                 denied_generation: 0,
                 registration: 0,
                 reporting: false,
+                ownership_conflict: false,
                 superseded: false,
                 binding: heartbeat::Binding::default(),
             }),
@@ -133,8 +137,15 @@ impl Node {
         }
     }
 
+    fn pause_for_ownership_conflict(&self, current: &mut Current) {
+        current.ownership_conflict = true;
+        current.binding.pause();
+        current.reporting = false;
+        self.control.pause();
+    }
+
     fn deny_locked(&self, current: &mut Current) {
-        if current.superseded {
+        if current.superseded || current.ownership_conflict {
             return;
         }
         current.binding.pause();

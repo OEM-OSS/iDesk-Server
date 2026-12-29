@@ -15,6 +15,7 @@ pub(crate) const MAX_BACKOFF: u64 = 300;
 enum Failure {
     Unavailable,
     Denied,
+    OwnershipConflict,
     Identity,
     Restart,
     Invalid,
@@ -27,6 +28,7 @@ impl Failure {
         match self {
             Self::Unavailable => "unavailable",
             Self::Denied => "access-denied",
+            Self::OwnershipConflict => "snapshot-ownership-conflict",
             Self::Identity => "identity-conflict",
             Self::Restart => "restart-required",
             Self::Invalid => "invalid-config",
@@ -105,7 +107,8 @@ impl Sync {
                     // A conflict caught during a GET may already have been
                     // resolved. A leftover permit must not skip backoff.
                     let state = self.node.state();
-                    if state.superseded || (self.registered && (state.binding.rebind_requested()
+                    if state.superseded || (!state.ownership_conflict && self.registered
+                        && (state.binding.rebind_requested()
                         || state.saved.as_ref().is_some_and(|s| s.revoked)))
                     {
                         break;
@@ -123,7 +126,11 @@ impl Sync {
             Failure::Throttled(seconds) => self.backoff.max(seconds),
             _ => self.backoff,
         };
-        if matches!(error, Failure::Denied | Failure::Identity) {
+        if matches!(error, Failure::OwnershipConflict) {
+            // Do not clear registered. Even a fresh POST could steal the new
+            // process's boot binding before our last heartbeat returns 409.
+            self.node.pause_for_ownership_conflict(&mut self.node.state());
+        } else if matches!(error, Failure::Denied | Failure::Identity) {
             self.registered = false;
             self.node.state().binding.pause();
         }
@@ -136,7 +143,7 @@ impl Sync {
     fn request(&mut self) -> Option<(RequestBuilder, u64)> {
         let node = &self.node;
         let mut state = node.state();
-        if state.superseded {
+        if state.superseded || state.ownership_conflict {
             return None;
         }
         let applied = state.saved.as_ref().filter(|s| !s.revoked)
@@ -165,6 +172,7 @@ impl Sync {
             self.client.post(format!("{url}/api/relay-node/register"))
                 .header("X-IDesk-Boot-Id", node.boot_id.as_str())
                 .header("X-IDesk-Heartbeat-Capability", "1")
+                .header("X-IDesk-Session-Boot-Capability", "1")
                 .json(&serde_json::json!({
                     "node_uid": node.settings.uid,
                     "instance_uid": node.instance,
@@ -188,7 +196,13 @@ impl Sync {
     }
 
     async fn poll(&mut self) -> Result<bool, Failure> {
-        let (request, generation) = self.request().ok_or(Failure::Denied)?;
+        let (request, generation) = self.request().ok_or_else(|| {
+            if self.node.state().ownership_conflict {
+                Failure::OwnershipConflict
+            } else {
+                Failure::Denied
+            }
+        })?;
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let was_registered = self.registered;
         let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
@@ -234,6 +248,9 @@ impl Sync {
         let mut state = self.node.state();
         if state.superseded || state.denied_generation != generation {
             return Err(Failure::Denied);
+        }
+        if state.ownership_conflict {
+            return Err(Failure::OwnershipConflict);
         }
         if !was_get {
             state.registration = state.registration.wrapping_add(1);
@@ -288,6 +305,31 @@ impl Node {
         if state.superseded || generation != state.denied_generation {
             return Err(Failure::Denied);
         }
+        if state.ownership_conflict {
+            return Err(Failure::OwnershipConflict);
+        }
+        // Check the volume before classifying a new key as a remote identity
+        // error. Both the response and the disk may belong to a newer boot.
+        let writer = Writer::acquire(&self.settings.dir).map_err(|_| {
+            if !next.config.enabled {
+                self.control.pause();
+            }
+            Failure::Storage
+        })?;
+        let disk = match Snapshot::read_candidate(&self.settings, &self.instance) {
+            Ok(disk) if disk == state.observed => disk,
+            _ => {
+                self.pause_for_ownership_conflict(&mut state);
+                return Err(Failure::OwnershipConflict);
+            }
+        };
+        // An unchanged previous token's snapshot is a comparison baseline
+        // only. A GET cannot authorize its adoption.
+        if disk.as_ref().is_some_and(|s| !s.is_bound(&self.settings, &self.instance))
+            && (!registration || state.saved.is_some())
+        {
+            return Err(Failure::Denied);
+        }
         if self.pinned.as_ref().is_some_and(|pin| pin != &next.key_fingerprint) {
             return Err(Failure::Identity);
         }
@@ -306,6 +348,8 @@ impl Node {
             }
         }
         if !self.listen.matches(&next.config.listen) {
+            // deny_locked performs its own locked identity check.
+            drop(writer);
             // A valid disable must still take effect if the administrator
             // changed the listener as part of the same edit.
             if !next.config.enabled {
@@ -316,27 +360,14 @@ impl Node {
         if !next.config.enabled {
             self.control.pause();
         }
-        // Never reacquire after a failed lock. A different process may be in
-        // the middle of replacing this volume's configuration.
-        let writer = Writer::acquire(&self.settings.dir).map_err(|_| Failure::Storage)?;
-        let disk = match Snapshot::load(&self.settings, &self.instance) {
-            Ok(disk) => disk,
-            Err(_) if registration && state.saved.is_none()
-                && state.observed.as_ref().is_some_and(|old| !old.is_bound(&self.settings, &self.instance)) =>
-            {
-                Snapshot::read_candidate(&self.settings, &self.instance).map_err(|_| Failure::Denied)?
-            }
-            Err(_) => return Err(Failure::Denied),
-        };
-        // Compare even for an identical GET. A second boot may have committed
-        // a newer (or revoked) snapshot since this request was issued.
-        if disk != state.observed || disk.as_ref().is_some_and(|saved| {
+        if disk.as_ref().is_some_and(|saved| {
             saved.key_fingerprint != next.key_fingerprint
                 || saved.config.config_version > next.config.config_version
                 || (saved.config.config_version == next.config.config_version && saved.config != next.config)
                 || (saved.revoked && !registration)
         }) {
-            return Err(Failure::Denied);
+            self.pause_for_ownership_conflict(&mut state);
+            return Err(Failure::OwnershipConflict);
         }
         if state.saved.as_ref().is_some_and(|current| !current.revoked && current.config == next.config) {
             return Ok(());
@@ -441,8 +472,8 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[test]
-    fn concurrent_first_registration_cannot_claim_an_already_taken_volume() {
+    #[tokio::test]
+    async fn concurrent_first_registration_cannot_claim_an_already_taken_volume() {
         let temp = tempfile::tempdir().unwrap();
         let first = managed_node(&temp);
         let other = managed_node(&temp);
@@ -451,8 +482,71 @@ mod tests {
         let path = first.settings.dir.join("node_snapshot.json");
         let before = std::fs::read(&path).unwrap();
         cfg.config_version += 1;
-        assert!(matches!(first.install_registration(cfg, 0), Err(Failure::Denied)));
+        assert!(matches!(first.install_registration(cfg, 0), Err(Failure::OwnershipConflict)));
         assert!(first.state().saved.is_none());
+        let mut sync = Sync::new(first).unwrap();
+        assert!(!sync.registered);
+        assert!(sync.request().is_none());
+        assert!(matches!(sync.poll().await, Err(Failure::OwnershipConflict)));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn ownership_conflict_before_heartbeat_cannot_reclaim_the_replacement_boot() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = managed_node(&temp);
+        let mut cfg = initial_config(&old);
+        old.install_registration(cfg.clone(), 0).unwrap();
+        let mut sync = Sync::new(old.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let registration = old.report_generation().unwrap();
+        let (lease, _, _) = old.heartbeat_context().unwrap();
+        let (get, generation) = sync.request().unwrap();
+        let get = get.build().unwrap();
+        assert_eq!(get.method(), reqwest::Method::GET);
+        assert!(!get.headers().contains_key("x-idesk-session-boot-capability"));
+
+        let new = managed_node(&temp);
+        assert_eq!(old.instance, new.instance);
+        assert_ne!(old.boot_id, new.boot_id);
+        cfg.config_version += 1;
+        new.install_registration(cfg.clone(), 0).unwrap();
+        let mut replacement = Sync::new(new.clone()).unwrap();
+        replacement.confirm(false, 0, true).unwrap();
+        let path = new.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+
+        let err = old.install(cfg, generation).unwrap_err();
+        assert!(matches!(err, Failure::OwnershipConflict));
+        assert!(!old.control.accepting_new_pairs());
+        assert!(old.heartbeat_context().is_none());
+        assert_eq!(old.report_generation(), None);
+        old.report_denied(registration);
+        let backoff = sync.backoff;
+        // A stale rebind notification must not bypass the retry delay.
+        old.register_again.notify_one();
+        {
+            use hbb_common::futures_util::poll;
+            let mut retry = Box::pin(sync.retry(err));
+            assert!(poll!(&mut retry).is_pending());
+        }
+        assert_eq!(sync.backoff, backoff * 2);
+        assert!(sync.registered);
+        assert!(sync.request().is_none());
+        assert!(matches!(sync.poll().await, Err(Failure::OwnershipConflict)));
+        assert!(matches!(sync.confirm(true, generation, true), Err(Failure::OwnershipConflict)));
+        assert!(matches!(sync.confirm(false, generation, true), Err(Failure::OwnershipConflict)));
+        assert!(!old.state().saved.as_ref().unwrap().revoked);
+        assert!(!old.superseded());
+
+        let mut headers = header::HeaderMap::new();
+        headers.insert("x-idesk-boot-superseded", header::HeaderValue::from_static("1"));
+        old.heartbeat_response(lease, StatusCode::CONFLICT, &headers);
+        assert!(old.superseded());
+        assert!(sync.request().is_none());
+        assert!(new.heartbeat_context().is_some());
+        assert!(new.report_generation().is_some());
+        assert!(new.control.accepting_new_pairs());
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
@@ -495,13 +589,14 @@ mod tests {
                 value.save(&node.settings.dir).unwrap();
             }
             let before = std::fs::read(&path).ok();
-            assert!(matches!(node.install(cfg.clone(), 0), Err(Failure::Denied)), "{change}");
+            assert!(matches!(node.install(cfg.clone(), 0), Err(Failure::OwnershipConflict)), "{change}");
             let mut disable = cfg;
             disable.config_version += 2;
             disable.enabled = false;
-            assert!(matches!(node.install(disable.clone(), 0), Err(Failure::Denied)), "{change}");
+            assert!(matches!(node.install(disable.clone(), 0), Err(Failure::OwnershipConflict)), "{change}");
             node.deny();
-            assert!(matches!(node.install_registration(disable, 1), Err(Failure::Denied)), "{change}");
+            assert_eq!(node.state().denied_generation, 0, "{change}");
+            assert!(matches!(node.install_registration(disable, 0), Err(Failure::OwnershipConflict)), "{change}");
             assert_eq!(std::fs::read(path).ok(), before, "{change}");
         }
     }
@@ -523,11 +618,11 @@ mod tests {
             if replaced {
                 cfg.config_version += 1;
                 first.install(cfg.clone(), 0).unwrap();
-                assert!(matches!(next.install_registration(cfg, 0), Err(Failure::Denied)));
+                assert!(matches!(next.install_registration(cfg, 0), Err(Failure::OwnershipConflict)));
                 assert!(Snapshot::load(&first.settings, &first.instance).unwrap().is_some());
             } else {
                 next.install_registration(cfg.clone(), 0).unwrap();
-                assert!(matches!(first.install(cfg, 0), Err(Failure::Denied)));
+                assert!(matches!(first.install(cfg, 0), Err(Failure::OwnershipConflict)));
                 assert!(Snapshot::load(&next.settings, &next.instance).unwrap().is_some());
             }
         }
@@ -627,6 +722,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_advertises_boot_bound_session_reports_alongside_heartbeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let mut sync = Sync::new(node.clone()).unwrap();
+        let request = sync.request().unwrap().0.build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().path(), "/api/relay-node/register");
+        assert_eq!(request.headers()["x-idesk-boot-id"], node.boot_id.as_str());
+        assert_eq!(request.headers()["x-idesk-heartbeat-capability"], "1");
+        assert_eq!(request.headers()["x-idesk-session-boot-capability"], "1");
+    }
+
+    #[tokio::test]
     async fn a_snapshot_and_a_get_never_grant_a_boot_binding() {
         let temp = tempfile::tempdir().unwrap();
         let first = managed_node(&temp);
@@ -641,6 +749,7 @@ mod tests {
         assert_eq!(register.method(), reqwest::Method::POST);
         assert_eq!(register.headers()["x-idesk-boot-id"], node.boot_id.as_str());
         assert_eq!(register.headers()["x-idesk-heartbeat-capability"], "1");
+        assert_eq!(register.headers()["x-idesk-session-boot-capability"], "1");
         // Old POST, then a live upgrade advertised via GET (also on 304).
         assert!(!sync.confirm(false, 0, false).unwrap());
         assert!(!sync.confirm(true, 0, true).unwrap());
