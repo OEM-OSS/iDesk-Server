@@ -446,21 +446,29 @@ fn ticket_tag(s: &str) -> Option<hmacsha256::Tag> {
 /// May the sender of a punch hole or relay request for `target` start a
 /// session? `ip` is the TCP peer address, never a forwarded header.
 pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'static str> {
-    let (snap, secret) = {
+    let (snapshot, secret) = {
         let state = STATE.read().map_err(|_| DENY_WAITING)?;
-        let Some(snap) = state.policy()? else { return Ok(()) };
-        (snap, state.secret.clone())
+        (state.policy(), state.secret.clone())
     };
-    if !token.is_empty() {
-        if ticket_valid(token, &secret, target) {
-            return Ok(());
+    if !token.is_empty() && has_web_ticket_prefix(token) {
+        if !ticket_valid(token, &secret, target) {
+            return Err(DENY_UNAPPROVED);
         }
+        // A valid ticket cannot bypass a fail-closed policy outage.
+        snapshot?;
+        return Ok(());
+    }
+    let Some(snap) = snapshot? else { return Ok(()) };
+    if !token.is_empty() {
         if let Some(id) = snap.tokens.get(&hex(&sha256::hash(token.as_bytes()).0)) {
             return if snap.may_initiate(id) {
                 Ok(())
             } else {
                 Err(snap.denial_for(id))
             };
+        }
+        if snap.strict() {
+            return Err(DENY_UNAPPROVED);
         }
     }
     let ids = if snap.strict() && !snap.ip_match {
@@ -616,11 +624,7 @@ pub(crate) fn start(relays: RelayPool) {
 }
 
 async fn run(url: String, secret: String, every: Duration, relays: RelayPool) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("idesk-server/{}", crate::version::VERSION))
-        .build()
-    {
+    let client = match crate::common::console_client(&url, Default::default()) {
         Ok(c) => c,
         Err(err) => {
             log::error!("Console link: no HTTP client: {err}");

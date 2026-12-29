@@ -6,12 +6,14 @@ mod procfs;
 mod snapshot;
 mod sync;
 
+pub(crate) use sync::MAX_BACKOFF;
+
 use crate::relay_server::RelayControl;
 use config::{fingerprint, Listen, Settings};
 use hbb_common::{log, tokio, ResultType};
 use snapshot::Snapshot;
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
@@ -21,6 +23,8 @@ struct Current {
     // A report can revoke the token while a configuration GET is in flight.
     // A reply from before that rejection may never reopen the gate.
     denied_generation: u64,
+    registration: u64,
+    reporting: bool,
     // Ephemeral: a saved configuration never authorizes a heartbeat.
     binding: heartbeat::Binding,
 }
@@ -49,7 +53,7 @@ impl Node {
         let mut pinned = if key.is_empty() { None } else { Some(fingerprint(key)?) };
         let instance = snapshot::instance_uid(&settings.dir)?;
         let listen = Listen {
-            host: Some(bind.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            host: bind,
             port,
         };
         let saved = match Snapshot::load(&settings, &instance) {
@@ -79,6 +83,8 @@ impl Node {
             current: Mutex::new(Current {
                 saved,
                 denied_generation: 0,
+                registration: 0,
+                reporting: false,
                 binding: heartbeat::Binding::default(),
             }),
             control,
@@ -93,11 +99,32 @@ impl Node {
         self.deny_locked(&mut self.state());
     }
 
+    pub(crate) fn report_generation(&self) -> Option<u64> {
+        let current = self.state();
+        (current.reporting && !current.binding.rebind_requested()
+            && current.saved.as_ref().is_some_and(|s| !s.revoked))
+            .then_some(current.registration)
+    }
+
+    pub(crate) fn report_denied(&self, generation: u64) {
+        let mut current = self.state();
+        if current.reporting && !current.binding.rebind_requested()
+            && current.registration == generation
+        {
+            self.deny_locked(&mut current);
+        }
+    }
+
     fn deny_locked(&self, current: &mut Current) {
         current.binding.pause();
         self.control.pause();
-        current.denied_generation += 1;
+        current.denied_generation = current.denied_generation.wrapping_add(1);
+        current.reporting = false;
+        self.register_again.notify_one();
         if let Some(saved) = current.saved.as_mut() {
+            if saved.revoked {
+                return;
+            }
             saved.revoked = true;
             if saved.save(&self.settings.dir).is_err() {
                 self.discard_stale();
@@ -143,7 +170,7 @@ impl Node {
             self.settings.url.clone(),
             self.settings.token.clone(),
             self.instance.clone(),
-            move || self.deny(),
+            self,
         );
         tokio::spawn(sync.run());
     }
@@ -151,6 +178,10 @@ impl Node {
 
 impl Listen {
     fn matches(&self, requested: &Self) -> bool {
-        self.port == requested.port && (requested.host.is_none() || requested.host == self.host)
+        self.port == requested.port && match (self.host, requested.host) {
+            (_, None) => true,
+            (None, Some(host)) => host.is_unspecified(),
+            (Some(bound), Some(host)) => bound == host,
+        }
     }
 }

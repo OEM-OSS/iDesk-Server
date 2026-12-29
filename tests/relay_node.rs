@@ -125,7 +125,9 @@ async fn report(
     Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
 ) -> StatusCode {
     let mut c = state.lock().unwrap();
-    if !authenticated(&headers, &c, false) {
+    if !authenticated(&headers, &c, false)
+        || headers.get("accept").and_then(|v| v.to_str().ok()) != Some("application/json")
+    {
         return StatusCode::FORBIDDEN;
     }
     c.reports.push(body);
@@ -402,6 +404,28 @@ async fn live_policy_drains_instead_of_dropping_sessions() {
     until(|| snapshot(root)["revoked"] == true).await;
     refuses_new_pairs(port).await;
     transfer(&mut a, &mut b).await;
+}
+
+#[tokio::test]
+async fn configuration_identity_conflict_pauses_pairs_until_the_pinned_node_registers_again() {
+    let port = 31566;
+    let dir = fixture();
+    let root = dir.path();
+    let (url, state) = console(config(port, 1, true, 512));
+    let _relay = start(root, &url, port);
+    until(|| state.lock().unwrap().applied == Some(1)).await;
+    let mut a = join(port, "active", "").await;
+    let mut b = join(port, "active", "123456789").await;
+    transfer(&mut a, &mut b).await;
+    state.lock().unwrap().status = StatusCode::CONFLICT;
+    until(|| snapshot(root)["revoked"] == true).await;
+    refuses_new_pairs(port).await;
+    transfer(&mut a, &mut b).await;
+    state.lock().unwrap().status = StatusCode::OK;
+    until(|| snapshot(root)["revoked"] == false).await;
+    let mut c = join(port, "new", "").await;
+    let mut d = join(port, "new", "123456789").await;
+    transfer(&mut c, &mut d).await;
 }
 
 #[tokio::test]

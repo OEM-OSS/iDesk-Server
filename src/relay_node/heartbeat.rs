@@ -86,7 +86,6 @@ impl Node {
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.deny_locked(&mut state);
-                self.register_again.notify_one();
             }
             StatusCode::CONFLICT => {
                 state.binding.active = false;

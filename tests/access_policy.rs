@@ -77,7 +77,8 @@ struct Console {
 type Shared = Arc<Mutex<Console>>;
 
 fn authorized(headers: &HeaderMap) -> bool {
-    headers.get("authorization").and_then(|v| v.to_str().ok())
+    headers.get("accept").and_then(|v| v.to_str().ok()) == Some("application/json")
+        && headers.get("authorization").and_then(|v| v.to_str().ok())
         == Some(&format!("Bearer {SECRET}"))
         && headers.get("user-agent").and_then(|v| v.to_str().ok())
             == Some(concat!("idesk-server/", env!("CARGO_PKG_VERSION")))
@@ -768,6 +769,12 @@ async fn incoming_only_device_receives_but_cannot_start() {
     assert_relay_refused(&mut conn, DENY_INCOMING_ONLY).await;
 
     // desk -> kiosk works.
+    for token in ["cdw1.invalid", "cdw2.invalid"] {
+        let mut refused = punch(PORT_INCOMING, &key, &kiosk.id, token).await;
+        assert_refused(&mut refused, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+        let mut refused = request_relay(PORT_INCOMING, &kiosk.id, token).await;
+        assert_relay_refused(&mut refused, DENY_UNAPPROVED).await;
+    }
     let mut conn = punch(PORT_INCOMING, &key, &kiosk.id, "").await;
     assert_forwarded(&mut conn, &kiosk).await;
 }
@@ -818,6 +825,10 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
 
     // The token decides even when the IP match would let it through.
     let _approved = Peer::register(PORT_TOKEN, "tok-approved").await;
+    for token in ["unknown-token", "cdw1.invalid", "cdw2.invalid"] {
+        let mut refused = punch(PORT_TOKEN, &key, &target.id, token).await;
+        assert_refused(&mut refused, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    }
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "token-of-pending").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "").await;

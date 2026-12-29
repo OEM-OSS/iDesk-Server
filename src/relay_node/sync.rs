@@ -6,10 +6,10 @@ use super::{
     Node,
 };
 use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
-use reqwest::{header, redirect::Policy, Client, RequestBuilder, Response, StatusCode};
+use reqwest::{header, Client, RequestBuilder, Response, StatusCode};
 use std::{sync::Arc, time::Duration};
 
-pub(super) const MAX_BACKOFF: u64 = 300;
+pub(crate) const MAX_BACKOFF: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
 enum Failure {
@@ -48,21 +48,20 @@ pub(crate) struct Sync {
     client: Client,
     registered: bool,
     advertised: bool,
+    wildcard_v6: bool,
     last_error: Option<Failure>,
     backoff: u64,
 }
 
 impl Sync {
     pub(super) fn new(node: Arc<Node>) -> ResultType<Self> {
-        let mut client = Client::builder()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(10))
-            .user_agent(format!("idesk-server/{}", crate::version::VERSION));
-        if node.settings.url.starts_with("http://") {
-            client = client.no_proxy();
-        }
-        let client = client.build()?;
-        Ok(Self { node, client, registered: false, advertised: false, last_error: None, backoff: 5 })
+        let client = crate::common::console_client(&node.settings.url, Default::default())?;
+        let wildcard_v6 = node.state().saved.as_ref().and_then(|s| s.config.listen.host)
+            .is_some_and(|host| host.is_ipv6());
+        Ok(Self {
+            node, client, registered: false, advertised: false,
+            wildcard_v6, last_error: None, backoff: 5,
+        })
     }
 
     pub(super) async fn register_until_ready(&mut self) {
@@ -139,6 +138,7 @@ impl Sync {
         }
         if !self.registered {
             state.binding.pause();
+            state.reporting = false;
         }
         let current = state.saved.as_ref();
         let key = current.map(|s| &s.key_fingerprint).or(node.pinned.as_ref());
@@ -162,7 +162,8 @@ impl Sync {
                     "instance_uid": node.instance,
                     "version": crate::version::VERSION,
                     "platform": format!("{}-{arch}", std::env::consts::OS),
-                    "listen_host": node.listen.host,
+                    "listen_host": node.listen.host.map(|host| host.to_string())
+                        .unwrap_or_else(|| if self.wildcard_v6 { "::".into() } else { "0.0.0.0".into() }),
                     "listen_port": node.listen.port,
                     "ws_listen_port": node.listen.port + 2,
                     "key_fingerprint": key,
@@ -194,8 +195,20 @@ impl Sync {
                 self.node.deny();
                 Err(Failure::Denied)
             }
-            StatusCode::CONFLICT => Err(Failure::Identity),
-            StatusCode::UNPROCESSABLE_ENTITY => Err(Failure::Invalid),
+            StatusCode::CONFLICT => {
+                // Keep existing streams alive. A cached identity must not
+                // admit new pairs until registration succeeds again.
+                self.node.deny();
+                Err(Failure::Identity)
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                // listen_any serves both families. The console requires a
+                // concrete IP literal even for an unspecified local bind.
+                if !was_registered && self.node.listen.host.is_none() {
+                    self.wildcard_v6 = !self.wildcard_v6;
+                }
+                Err(Failure::Invalid)
+            }
             StatusCode::TOO_MANY_REQUESTS => {
                 let seconds = response.headers().get(header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok()).map_or(0, retry_after);
@@ -211,6 +224,8 @@ impl Sync {
             return Err(Failure::Denied);
         }
         if !was_get {
+            state.registration = state.registration.wrapping_add(1);
+            state.reporting = true;
             self.registered = true;
             if supported {
                 state.binding.grant();
@@ -360,6 +375,39 @@ mod tests {
         node.install(update, 1).unwrap();
         assert!(!load().config.enabled);
         assert!(!node.control.accepts(2));
+    }
+
+    #[tokio::test]
+    async fn session_reports_are_bound_to_one_registration_even_without_heartbeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let mut cfg = initial_config(&node);
+        cfg.listen.host = Some("::".parse().unwrap());
+        assert!(node.listen.matches(&cfg.listen));
+        assert!(!node.listen.matches(&super::super::Listen {
+            host: Some("127.0.0.1".parse().unwrap()), port: 21117,
+        }));
+        node.install(cfg.clone(), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        assert_eq!(node.report_generation(), None);
+        sync.confirm(false, 0, false).unwrap();
+        let previous = node.report_generation().unwrap();
+        sync.confirm(false, 0, false).unwrap();
+        let current = node.report_generation().unwrap();
+        assert_ne!(previous, current);
+        node.report_denied(previous);
+        assert!(node.control.accepting_new_pairs());
+        node.report_denied(current);
+        assert_eq!(node.report_generation(), None);
+        assert!(!node.control.accepting_new_pairs());
+        tokio::time::timeout(Duration::from_millis(500), node.register_again.notified())
+            .await.unwrap();
+        node.report_denied(current);
+        assert_eq!(node.state().denied_generation, 1);
+        node.install(cfg, 1).unwrap();
+        sync.confirm(false, 1, false).unwrap();
+        node.report_denied(current);
+        assert!(node.control.accepting_new_pairs());
     }
 
     #[test]

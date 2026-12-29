@@ -14,14 +14,14 @@
 //! waits on HTTP. Managed nodes use their own identity and endpoint. Legacy
 //! relays keep using the console link.
 
-use crate::common::report::{self, Outcome};
+use crate::{common::report::{self, Outcome}, relay_node::{Node, MAX_BACKOFF}};
 use hbb_common::{log, tokio};
 use serde_derive::Serialize;
 use std::{
     net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -67,17 +67,17 @@ pub fn start() {
     };
     ON.store(true, Ordering::SeqCst);
     log::info!("Console link: relay sessions reported every {}s", EVERY.as_secs());
-    tokio::spawn(run(url, secret, None, || {}));
+    tokio::spawn(run(url, secret, None, None));
 }
 
 pub fn start_node(
     url: String,
     token: String,
     instance_uid: String,
-    on_denied: impl Fn() + Send + Sync + 'static,
+    node: Arc<Node>,
 ) {
     ON.store(true, Ordering::SeqCst);
-    tokio::spawn(run(url, token, Some(instance_uid), on_denied));
+    tokio::spawn(run(url, token, Some(instance_uid), Some(node)));
 }
 
 /// A pair just formed. Whichever side named a device is the controller: the
@@ -139,33 +139,20 @@ async fn run(
     url: String,
     secret: String,
     instance_uid: Option<String>,
-    on_denied: impl Fn() + Send + Sync,
+    node: Option<Arc<Node>>,
 ) {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("idesk-server/{}", crate::version::VERSION));
-    let (endpoint, builder) = if let Some(uid) = instance_uid {
-        use reqwest::header::{HeaderMap, HeaderValue, ACCEPT};
-        let endpoint = format!("{url}/api/relay-node/relay-sessions");
-        let Ok(instance) = HeaderValue::from_str(&uid) else {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let endpoint = if let Some(uid) = instance_uid {
+        let Ok(instance) = reqwest::header::HeaderValue::from_str(&uid) else {
             log::error!("Relay node: invalid instance header");
             return;
         };
-        let mut headers = HeaderMap::new();
         headers.insert("x-idesk-instance", instance);
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        builder = builder.default_headers(headers).redirect(reqwest::redirect::Policy::none());
-        if endpoint.starts_with("http://") {
-            // The only permitted plaintext destinations are literal loopback
-            // addresses. Never forward these requests through an HTTP proxy.
-            builder = builder.no_proxy();
-        }
-        (endpoint, builder)
+        format!("{url}/api/relay-node/relay-sessions")
     } else {
-        let endpoint = format!("{url}/api/server/relay-sessions");
-        (endpoint, builder)
+        format!("{url}/api/server/relay-sessions")
     };
-    let client = match builder.build() {
+    let client = match crate::common::console_client(&url, headers) {
         Ok(c) => c,
         Err(err) => {
             log::error!("Console link: no HTTP client: {err}");
@@ -173,8 +160,19 @@ async fn run(
         }
     };
     let mut failing = false;
+    let mut delay = EVERY;
     loop {
-        tokio::time::sleep(EVERY).await;
+        tokio::time::sleep(delay).await;
+        let generation = if let Some(node) = &node {
+            let Some(generation) = node.report_generation() else {
+                // Leave the bounded queue intact while revoked or rebinding.
+                delay = EVERY;
+                continue;
+            };
+            generation
+        } else {
+            0
+        };
         let batch = match PENDING.lock() {
             Ok(mut p) => std::mem::take(&mut *p),
             Err(_) => continue,
@@ -183,8 +181,13 @@ async fn run(
             continue;
         }
         let results = report::send(&client, &endpoint, &secret, "sessions", &batch).await;
-        if results.contains(&Outcome::Denied) {
-            on_denied();
+        if node.is_some() && results.contains(&Outcome::Denied) {
+            if let Some(node) = &node {
+                node.report_denied(generation);
+            }
+            delay = (delay * 2).min(Duration::from_secs(MAX_BACKOFF));
+        } else {
+            delay = EVERY;
         }
         let mut kept: Vec<_> = batch
             .into_iter()

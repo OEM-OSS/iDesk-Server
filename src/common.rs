@@ -53,11 +53,12 @@ pub fn relay_endpoint(host: &str, port: u16) -> Option<String> {
     }
     let host = host.strip_suffix('.').unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = norm_ip(ip);
         return (!ip.is_unspecified()).then(|| SocketAddr::new(ip, port).to_string());
     }
     if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
-        return (!ip.is_unspecified()).then(|| format!("[{ip}]:{port}"));
+        let ip = norm_ip(IpAddr::V6(ip.parse().ok()?));
+        return (!ip.is_unspecified()).then(|| SocketAddr::new(ip, port).to_string());
     }
     if host.len() > 253 || !host.split('.').all(|label| {
         !label.is_empty()
@@ -338,6 +339,25 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
         set_arg(key, &value);
     }
     Ok(())
+}
+
+// Both policy pulls and reporting carry credentials. Keep requests on the
+// configured endpoint and never hand a local HTTP secret to a system proxy.
+pub(crate) fn console_client(
+    url: &str,
+    mut headers: reqwest::header::HeaderMap,
+) -> reqwest::Result<reqwest::Client> {
+    use reqwest::header::{HeaderValue, ACCEPT};
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(format!("idesk-server/{}", crate::version::VERSION));
+    if url.trim_start().get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://")) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
 }
 
 pub fn console_link() -> Option<(String, String)> {
@@ -738,16 +758,25 @@ fn client_ip_with(
     if !is_trusted(client) {
         return client;
     }
-    let mut hops = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        let Ok(value) = value.to_str() else { return client };
-        hops.extend(value.split(',').map(str::trim));
-    }
-    for hop in hops.into_iter().rev() {
-        let Some(ip) = parse_hop(hop) else { break };
-        client = ip;
-        if !is_trusted(ip) {
-            break;
+    // Parse only the trusted suffix. HeaderValue::to_str rejects the whole
+    // field if an untrusted hop to the left contains obs-text.
+    let fields = headers.get_all("x-forwarded-for");
+    let values: Vec<_> = fields.iter().collect();
+    for value in values.into_iter().rev() {
+        for mut raw in value.as_bytes().rsplit(|b| *b == b',') {
+            while raw.first().is_some_and(u8::is_ascii_whitespace) {
+                raw = &raw[1..];
+            }
+            while raw.last().is_some_and(u8::is_ascii_whitespace) {
+                raw = &raw[..raw.len() - 1];
+            }
+            let Some(ip) = std::str::from_utf8(raw).ok().and_then(parse_hop) else {
+                return client;
+            };
+            client = ip;
+            if !is_trusted(ip) {
+                return client;
+            }
         }
     }
     client
@@ -764,6 +793,10 @@ mod tests {
         for host in ["0.0.0.0", "0.0.0.0.", "::", "[::]", "0:0:0:0:0:0:0:0"] {
             assert_eq!(relay_endpoint(host, 21117), None);
         }
+        for host in ["::ffff:0.0.0.0", "[::ffff:0.0.0.0]"] {
+            assert_eq!(relay_endpoint(host, 21117), None);
+        }
+        assert_eq!(relay_endpoint("[::ffff:192.0.2.1]", 21117).as_deref(), Some("192.0.2.1:21117"));
         assert_eq!(relay_endpoint("[::1]", 21117).as_deref(), Some("[::1]:21117"));
         assert!(parse_bind_address("0.0.0.0").unwrap().unwrap().is_unspecified());
     }
@@ -846,6 +879,38 @@ mod tests {
         }
         headers.insert("X-Real-IP", "192.0.2.66".parse().unwrap());
         headers
+    }
+
+    #[test]
+    fn non_ascii_forwarded_prefix_cannot_hide_the_proxy_appended_client() {
+        use tungstenite::http::HeaderValue;
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = parse_trusted_proxies("127.0.0.1/32,10.0.0.0/8").unwrap();
+        let mut headers = xff(&[]);
+        headers.append("x-forwarded-for", HeaderValue::from_bytes(b"\xff, \t198.51.100.9 ").unwrap());
+        headers.append("x-forwarded-for", "10.0.0.1".parse().unwrap());
+        assert_eq!(client_ip_with(peer, &headers, &trusted).to_string(), "198.51.100.9");
+        headers.append("x-forwarded-for", HeaderValue::from_bytes(b"192.0.2.1,\xff,10.0.0.2").unwrap());
+        assert_eq!(client_ip_with(peer, &headers, &trusted).to_string(), "10.0.0.2");
+    }
+
+    #[tokio::test]
+    async fn console_http_requests_do_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = console_client(&url, Default::default()).unwrap();
+        let responder = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(request).unwrap().to_lowercase().contains("accept: application/json"));
+            stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        };
+        let (reply, _) = tokio::join!(client.get(&url).send(), responder);
+        assert_eq!(reply.unwrap().status().as_u16(), 307);
     }
 
     #[test]
