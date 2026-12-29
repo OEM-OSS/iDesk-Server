@@ -14,7 +14,8 @@
 //! waits on HTTP. Managed nodes use their own identity and endpoint. Legacy
 //! relays keep using the console link.
 
-use crate::{common::report::{self, Outcome}, relay_node::{Node, MAX_BACKOFF}};
+use crate::common::report::{self, Outcome};
+use crate::relay_node::{Node, MAX_BACKOFF};
 use hbb_common::{log, tokio};
 use serde_derive::Serialize;
 use std::{
@@ -148,6 +149,13 @@ async fn run(
             return;
         };
         headers.insert("x-idesk-instance", instance);
+        if let Some(node) = &node {
+            let Ok(boot) = reqwest::header::HeaderValue::from_str(&node.boot_id) else {
+                log::error!("Relay node: invalid boot header");
+                return;
+            };
+            headers.insert("x-idesk-boot-id", boot);
+        }
         format!("{url}/api/relay-node/relay-sessions")
     } else {
         format!("{url}/api/server/relay-sessions")

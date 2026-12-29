@@ -32,7 +32,7 @@ struct Current {
 pub(crate) struct Node {
     settings: Settings,
     instance: String,
-    boot_id: String,
+    pub(crate) boot_id: String,
     started: Instant,
     heartbeat_ready: tokio::sync::Notify,
     register_again: tokio::sync::Notify,

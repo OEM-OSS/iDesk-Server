@@ -127,6 +127,7 @@ async fn report(
     let mut c = state.lock().unwrap();
     if !authenticated(&headers, &c, false)
         || headers.get("accept").and_then(|v| v.to_str().ok()) != Some("application/json")
+        || headers.get("x-idesk-boot-id").and_then(|v| v.to_str().ok()) != c.boots.last().map(String::as_str)
     {
         return StatusCode::FORBIDDEN;
     }
