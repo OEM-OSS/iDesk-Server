@@ -211,6 +211,36 @@ static SIGNAL_CONNECTIONS: Lazy<Arc<Quota>> =
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 
+// An ordered reply need not extend the socket's receive deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TcpActivity {
+    Refresh,
+    RetryWithoutRefresh,
+    Complete,
+}
+
+impl TcpActivity {
+    fn forwarded(ok: bool) -> Self {
+        if ok { Self::Refresh } else { Self::Complete }
+    }
+
+    fn negative_lookup(secure: bool, target: &str, msg: &RendezvousMessage) -> Self {
+        // An encrypted controller may look up another ID on the same channel.
+        // A policy refusal or malformed target ends an unbound request.
+        let Some(rendezvous_message::Union::PunchHoleResponse(reply)) = msg.union.as_ref() else {
+            return Self::Complete;
+        };
+        if secure && !target.is_empty() && target.len() <= MAX_PEER_ID_LEN
+            && reply.failure.enum_value() == Ok(punch_hole_response::Failure::ID_NOT_EXIST)
+            && reply.other_failure.is_empty()
+        {
+            Self::RetryWithoutRefresh
+        } else {
+            Self::Complete
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Native,
@@ -1161,7 +1191,7 @@ impl RendezvousServer {
         peer_ip: IpAddr,
         key: &str,
         transport: Transport,
-    ) -> bool {
+    ) -> TcpActivity {
         let ws = transport != Transport::Native;
         if let Some(payload) = msg_in.union {
             match payload {
@@ -1179,17 +1209,17 @@ impl RendezvousServer {
                     }
                     return self.handle_tcp_punch_hole_request(
                         addr, peer_ip, ph, key, transport, sink,
-                    ).await.unwrap_or(false);
+                    ).await.unwrap_or(TcpActivity::Complete);
                 }
                 rendezvous_message::Union::RequestRelay(mut rf) => {
                     if rf.id.len() > MAX_PEER_ID_LEN {
                         log::warn!("Drop RequestRelay from {}: peer ID too long ({} bytes)", peer_ip, rf.id.len());
-                        return false;
+                        return TcpActivity::Complete;
                     }
                     // The length only: relay uuids are not logged.
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
-                        return false;
+                        return TcpActivity::Complete;
                     }
                     let admission = policy::check_initiator(&rf.token, peer_ip, &rf.id)
                         .and_then(|_| policy::check_target(&rf.id));
@@ -1203,7 +1233,7 @@ impl RendezvousServer {
                             log::info!("Policy: refused relay from {} to {}: {}",
                                 peer_ip, peer_id_for_log(&rf.id), reason);
                             Self::send_to_sink(sink, Self::relay_refusal(reason)).await;
-                            return false;
+                            return TcpActivity::Complete;
                         }
                     };
                     {
@@ -1219,19 +1249,19 @@ impl RendezvousServer {
                             controlled_context: Self::audit_context("relay"),
                             ..rf
                         });
-                        return self.send_to_peer(&target, target_ip, msg_out).await.is_ok();
+                        return TcpActivity::forwarded(self.send_to_peer(&target, target_ip, msg_out).await.is_ok());
                     }
                 }
                 rendezvous_message::Union::RelayResponse(mut rr) => {
                     if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server) {
                         log::warn!("Drop RelayResponse from {}: {} (length {})", peer_ip, err, rr.uuid.len());
-                        return false;
+                        return TcpActivity::Complete;
                     }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     let ack = rr.uuid.is_empty() && rr.relay_server.is_empty();
                     let Some((controller, attempt)) = self.claim_reply(
                         addr_b, peer_ip, rr.id(), &rr.relay_server, Some(ack),
-                    ).await else { return false };
+                    ).await else { return TcpActivity::Complete };
                     rr.socket_addr = Default::default();
                     rr.webrtc_sdp_answer = Self::checked_answer(std::mem::take(&mut rr.webrtc_sdp_answer));
                     if !rr.webrtc_sdp_answer.is_empty() {
@@ -1255,7 +1285,7 @@ impl RendezvousServer {
                         if let Some(refusal) = Self::check_relay_reply(&self.relay_pool, Some(attempt), &mut rr)
                         {
                             Self::send_to_shared(&controller, refusal);
-                            return false;
+                            return TcpActivity::Complete;
                         }
                     } else if !rr.relay_server.is_empty() {
                         if self.is_lan(addr_b) {
@@ -1269,22 +1299,22 @@ impl RendezvousServer {
                     Self::send_to_shared(&controller, msg_out);
                 }
                 rendezvous_message::Union::PunchHoleSent(phs) => {
-                    if phs.id.is_empty() { return false; }
+                    if phs.id.is_empty() { return TcpActivity::Complete; }
                     let Some(reply) = self.claim_reply(
                         AddrMangle::decode(&phs.socket_addr), peer_ip, &phs.id, &phs.relay_server, None,
-                    ).await else { return false };
+                    ).await else { return TcpActivity::Complete };
                     allow_err!(self.handle_hole_sent(phs, addr, (!ws).then_some(peer_ip), reply).await);
                 }
                 rendezvous_message::Union::LocalAddr(la) => {
-                    if la.id.is_empty() { return false; }
+                    if la.id.is_empty() { return TcpActivity::Complete; }
                     let Some(reply) = self.claim_reply(
                         AddrMangle::decode(&la.socket_addr), peer_ip, &la.id, &la.relay_server, None,
-                    ).await else { return false };
+                    ).await else { return TcpActivity::Complete };
                     policy::note_local_addr(&la.id, AddrMangle::decode(&la.local_addr), peer_ip);
                     allow_err!(self.handle_local_addr(la, addr, (!ws).then_some(peer_ip), reply).await);
                 }
                 rendezvous_message::Union::IceCandidate(ice) => {
-                    return self.handle_ice_candidate(ice, addr, peer_ip).await;
+                    return TcpActivity::forwarded(self.handle_ice_candidate(ice, addr, peer_ip).await);
                 }
                 rendezvous_message::Union::TestNatRequest(tar) => {
                     let mut msg_out = RendezvousMessage::new();
@@ -1304,7 +1334,7 @@ impl RendezvousServer {
                 rendezvous_message::Union::RegisterPk(rk) => {
                     let connection = match sink.as_ref() {
                         Some(Sink::Queued(connection)) => connection.clone(),
-                        _ => return false,
+                        _ => return TcpActivity::Complete,
                     };
                     let res = self.register_stream(rk, addr, &connection).await;
                     let mut msg_out = RendezvousMessage::new();
@@ -1315,11 +1345,15 @@ impl RendezvousServer {
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, msg_out).await;
-                    return res == register_pk_response::Result::OK;
+                    return if res == register_pk_response::Result::OK {
+                        TcpActivity::Refresh
+                    } else {
+                        TcpActivity::RetryWithoutRefresh
+                    };
                 }
                 rendezvous_message::Union::OnlineRequest(request) => {
                     if !Self::valid_online_request(&request.peers) {
-                        return false;
+                        return TcpActivity::Complete;
                     }
                     let mut response = RendezvousMessage::new();
                     response.set_online_response(OnlineResponse {
@@ -1331,7 +1365,7 @@ impl RendezvousServer {
                 _ => {}
             }
         }
-        false
+        TcpActivity::Complete
     }
 
     #[inline]
@@ -2075,21 +2109,23 @@ impl RendezvousServer {
         key: &str,
         transport: Transport,
         sink: &mut Option<Sink>,
-    ) -> ResultType<bool> {
+    ) -> ResultType<TcpActivity> {
         let target = ph.id.clone();
         let (msg, to_addr) = self
             .handle_punch_hole_request(addr, peer_ip, ph, key, transport)
             .await?;
         let Some((endpoint, attempt)) = to_addr else {
+            let secure = sink.as_ref().is_some_and(Sink::is_secure);
+            let activity = TcpActivity::negative_lookup(secure, &target, &msg);
             Self::send_to_sink(sink, msg).await;
-            return Ok(false);
+            return Ok(activity);
         };
         let address = try_into_v4(addr);
         let connection = {
             let mut controllers = self.tcp_punch.lock().await;
-            let Some(controller) = controllers.get_mut(&address) else { return Ok(false) };
+            let Some(controller) = controllers.get_mut(&address) else { return Ok(TcpActivity::Complete) };
             if !controller.remember(&target, endpoint.ip(), attempt) {
-                return Ok(false);
+                return Ok(TcpActivity::Complete);
             }
             controller.connection.clone()
         };
@@ -2099,7 +2135,7 @@ impl RendezvousServer {
             }
         }
         self.send_to_peer(&target, endpoint.ip(), msg).await?;
-        Ok(true)
+        Ok(TcpActivity::Refresh)
     }
 
     #[inline]
@@ -2577,7 +2613,7 @@ impl RendezvousServer {
                         if let (Some(old), Some(new)) = (&bound, &registering) {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
-                        let keep = self.handle_tcp(message, &mut sink, connection.addr, peer_ip, key, transport).await;
+                        let activity = self.handle_tcp(message, &mut sink, connection.addr, peer_ip, key, transport).await;
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
@@ -2586,6 +2622,7 @@ impl RendezvousServer {
                                 }
                             }
                         }
+                        let keep = activity == TcpActivity::Refresh;
                         if keep {
                             if let Some(id) = &bound {
                                 if !self.touch_stream(id, connection.id).await { break; }
@@ -2596,9 +2633,7 @@ impl RendezvousServer {
                         for _ in 0..64 {
                             match outbound.try_recv() { Ok(bytes) => writer.write(bytes).await?, Err(_) => break }
                         }
-                        // Registration clients may correct a rejected ID on the
-                        // same socket, but a rejection cannot extend its deadline.
-                        if !keep && bound.is_none() && registering.is_none() { break; }
+                        if activity == TcpActivity::Complete && bound.is_none() { break; }
                     }
                 }
             }
@@ -3275,6 +3310,25 @@ mod key_exchange_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn secure_lookup_miss_can_retry_without_refreshing_a_denial() {
+        use punch_hole_response::Failure;
+        use TcpActivity::*;
+        let missing = RendezvousServer::punch_refusal(Failure::ID_NOT_EXIST, "");
+        let denied = RendezvousServer::punch_refusal(Failure::ID_NOT_EXIST, "policy");
+        let wrong_key = RendezvousServer::punch_refusal(Failure::LICENSE_MISMATCH, "");
+        assert_eq!(TcpActivity::negative_lookup(true, "123456", &missing), RetryWithoutRefresh);
+        assert_eq!(TcpActivity::negative_lookup(false, "123456", &missing), Complete);
+        assert_eq!(TcpActivity::negative_lookup(true, "123456", &denied), Complete);
+        assert_eq!(TcpActivity::negative_lookup(true, "123456", &wrong_key), Complete);
+        assert_eq!(TcpActivity::negative_lookup(true, "", &missing), Complete);
+        assert_eq!(TcpActivity::negative_lookup(true, "123456", &RendezvousMessage::new()), Complete);
+        let oversized = "x".repeat(MAX_PEER_ID_LEN + 1);
+        assert_eq!(TcpActivity::negative_lookup(true, &oversized, &missing), Complete);
+        assert_eq!(TcpActivity::forwarded(false), Complete);
+        assert_eq!(TcpActivity::forwarded(true), Refresh);
+    }
+
     #[test]
     fn online_requests_are_bounded_before_peer_lookup() {
         let mut peers = vec!["test".to_owned(); super::MAX_ONLINE_PEERS];
