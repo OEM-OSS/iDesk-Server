@@ -89,7 +89,10 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(policy: RuntimePolicy, pool: &PoolConfig) -> Result<Self, String> {
+    fn new(mut policy: RuntimePolicy, pool: &PoolConfig) -> Result<Self, String> {
+        for node in &mut policy.nodes {
+            node.uid.make_ascii_lowercase();
+        }
         if policy.schema != 1 || policy.pool_version != pool.version
             || !(1..=MAX_RUNTIME_SECONDS).contains(&policy.ttl_seconds)
             || policy.nodes.len() != pool.nodes.len()
@@ -516,31 +519,39 @@ impl RelayPool {
 
     pub(crate) fn install(&self, config: &PoolConfig) -> Result<(), String> {
         config.validate()?;
+        let mut config = config.clone();
+        for node in &mut config.nodes {
+            node.uid.make_ascii_lowercase();
+        }
+        if let Some(uid) = &mut config.web_node_uid {
+            uid.make_ascii_lowercase();
+        }
         let mut state = self.lock();
         let mut previous = HashMap::new();
         if let Some(old) = state.as_ref() {
-            if &old.config == config {
+            if old.config == config {
                 return Ok(());
             }
             if config.version <= old.config.version {
                 return Err("stale or conflicting relay pool version".to_owned());
             }
             for (node, entry) in old.config.nodes.iter().zip(&old.entries) {
-                previous.insert(node.uid.to_ascii_lowercase(), entry);
+                previous.insert(node.uid.as_str(), entry);
             }
         }
         let mut entries = Vec::with_capacity(config.nodes.len());
         for node in &config.nodes {
             let address = node.address()?;
             let probe = node.probe_address()?;
-            let health = previous.get(&node.uid.to_ascii_lowercase())
+            let health = previous.get(node.uid.as_str())
                 .filter(|old| old.address == address && old.probe == probe)
                 .map(|old| old.health)
                 .unwrap_or_default();
             entries.push(Entry { address, probe, health, credit: [0; 3] });
         }
+        let empty = config.nodes.is_empty();
         *state = Some(Installed {
-            config: config.clone(),
+            config,
             entries,
             runtime: None,
             native_next: 0,
@@ -550,7 +561,7 @@ impl RelayPool {
         });
         drop(state);
         self.reconfigured.notify_one();
-        if config.nodes.is_empty() {
+        if empty {
             self.report.notify_one();
         }
         Ok(())
@@ -726,6 +737,17 @@ impl RelayPool {
     }
 }
 
+// Start one connection per address family before trying other addresses.
+fn probe_targets(targets: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut targets: Vec<_> = targets.collect();
+    if let Some(first) = targets.first() {
+        if let Some(other) = targets.iter().position(|addr| addr.is_ipv4() != first.is_ipv4()) {
+            targets.swap(1, other);
+        }
+    }
+    targets
+}
+
 async fn probe(address: String) -> ProbeOutcome {
     // Bound DNS and the connects to every address family together.
     let mut refused = false;
@@ -734,8 +756,11 @@ async fn probe(address: String) -> ProbeOutcome {
             return ProbeOutcome::ResolveFailed;
         };
         let mut result = ProbeOutcome::ResolveFailed;
-        for target in targets {
-            match TcpStream::connect(target).await {
+        let mut attempts = stream::iter(probe_targets(targets))
+            .map(TcpStream::connect)
+            .buffer_unordered(2);
+        while let Some(connected) = attempts.next().await {
+            match connected {
                 Ok(_) => return ProbeOutcome::Reachable,
                 Err(e) if e.kind() == ErrorKind::ConnectionRefused => refused = true,
                 Err(_) => result = ProbeOutcome::NetworkUnavailable,
@@ -755,7 +780,7 @@ mod tests {
     use super::*;
 
     impl RelayPool {
-        fn apply_probe(&self, version: u64, reachable: Vec<bool>) {
+        pub(crate) fn apply_probe(&self, version: u64, reachable: Vec<bool>) {
             self.apply_results(version, reachable.into_iter().map(|ok| {
                 if ok { ProbeOutcome::Reachable } else { ProbeOutcome::Refused }
             }).collect(), Instant::now());
@@ -788,6 +813,35 @@ mod tests {
             "schema": 1, "pool_version": config.version,
             "ttl_seconds": 30, "web_blocked": false, "nodes": nodes,
         })
+    }
+
+    #[test]
+    fn dual_stack_probes_start_one_attempt_per_family() {
+        let targets: Vec<SocketAddr> = ["[2001:db8::1]:1", "[2001:db8::2]:1", "192.0.2.1:1"]
+            .iter().map(|addr| addr.parse().unwrap()).collect();
+        let ordered = probe_targets(targets.into_iter());
+        assert!(ordered[0].is_ipv6() && ordered[1].is_ipv4());
+        assert_eq!(ordered.len(), 3);
+        assert!(probe_targets(std::iter::empty()).is_empty());
+        assert_eq!(probe_targets(ordered.into_iter().take(1)).len(), 1);
+    }
+
+    #[test]
+    fn installed_pool_and_runtime_compare_canonical_ids() {
+        let pool = RelayPool::default();
+        let mut cfg = config(2, 1);
+        let uid = "ab000000-0000-4000-a000-000000000001";
+        cfg.nodes[0].uid = uid.to_ascii_uppercase();
+        cfg.web_node_uid = Some(uid.to_ascii_uppercase());
+        pool.install(&cfg).unwrap();
+        pool.apply_probe(2, vec![true]);
+        pool.install_runtime(runtime(&cfg, &[100])).unwrap();
+        let saved = pool.config().unwrap();
+        assert_eq!(saved.nodes[0].uid, uid);
+        assert_eq!(saved.web_node_uid.as_deref(), Some(uid));
+        assert_eq!(pool.uid(Route::Native, "RELAY1.EXAMPLE.").as_deref(), Some(uid));
+        pool.install(&saved).unwrap();
+        assert!(pool.runtime_valid());
     }
 
     #[test]

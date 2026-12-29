@@ -452,7 +452,7 @@ async fn two_initiators_on_same_forwarded_ipv6_receive_only_their_responses() {
     assert_ne!(a, b);
     assert_eq!(AddrMangle::decode(&a).ip().to_string(), "2001:db8::25");
     for (addr, uuid) in [(b, "second"), (a, "first")] {
-        let mut responder = server.ws().await;
+        let mut responder = server.ws_ip("2001:db8::25").await;
         let mut response = RendezvousMessage::new();
         response.set_relay_response(RelayResponse {
             socket_addr: addr,
@@ -606,6 +606,35 @@ async fn relay_preserves_messages_for_native_ws_and_mixed_pairs() {
 }
 
 #[tokio::test]
+async fn unmanaged_hints_and_wrong_source_local_address_do_not_break_a_valid_punch() {
+    let server = Server::start().await;
+    let mut target = server.ws_ip("192.0.2.17").await;
+    register(&mut target, "123456769").await;
+    let mut controller = server.ws().await;
+    let mut request = punch("123456769", &server.key);
+    let Some(rendezvous_message::Union::PunchHoleRequest(ph)) = request.union.as_mut() else {
+        panic!("missing punch request");
+    };
+    ph.relay_hints = b"future schema".to_vec().into();
+    send(&mut controller, request).await;
+    let correlation = recv(&mut target).await.punch_hole().socket_addr.clone();
+    for ip in ["192.0.2.18", "192.0.2.17"] {
+        let mut responder = server.ws_ip(ip).await;
+        let mut msg = RendezvousMessage::new();
+        msg.set_local_addr(LocalAddr {
+            id: "123456769".into(), socket_addr: correlation.clone(),
+            local_addr: AddrMangle::encode("192.168.1.12:1515".parse().unwrap()).into(),
+            ..Default::default()
+        });
+        send(&mut responder, msg).await;
+        if ip == "192.0.2.18" {
+            assert!(timeout(Duration::from_millis(200), controller.next()).await.is_err());
+        }
+    }
+    assert!(recv(&mut controller).await.punch_hole_response().is_local());
+}
+
+#[tokio::test]
 async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
     let server = Server::start().await;
     let mut device = server.ws_ip("198.51.100.30").await;
@@ -648,8 +677,20 @@ async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
         "198.51.100.31"
     );
     // Two answers; the controller asked once, so it gets one.
+    // A different sender or a different ID must not spend the pending reply.
+    for (ip, id) in [("198.51.100.32", "123456770"), ("198.51.100.30", "123456777")] {
+        let mut impersonator = server.ws_ip(ip).await;
+        let mut response = RendezvousMessage::new();
+        let mut rr = RelayResponse {
+            socket_addr: correlation.clone(), uuid: "wrong-source".into(), ..Default::default()
+        };
+        rr.set_id(id.to_owned());
+        response.set_relay_response(rr);
+        send(&mut impersonator, response).await;
+        assert!(timeout(Duration::from_millis(200), controller.next()).await.is_err());
+    }
     for uuid in ["first", "second"] {
-        let mut responder = server.ws().await;
+        let mut responder = server.ws_ip("198.51.100.30").await;
         let mut response = RendezvousMessage::new();
         response.set_relay_response(RelayResponse {
             socket_addr: correlation.clone(),
@@ -838,10 +879,29 @@ async fn partial_ws_frame(ws: &mut Ws, announced: u64, sent: usize) -> &mut TcpS
 async fn signalling_messages_over_1_mib_are_refused() {
     use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
     let server = Server::start().await;
-    // 40000 IDs, about 560 KB.
+    // Keep the 40,000-ID aggregate and reject oversized individual queries.
     let ids: Vec<String> = (0..40_000).map(|i| format!("{:09}", 100_000_000 + i)).collect();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    assert_eq!(server.online(&ids).await.len(), 5_000);
+    let mut states = Vec::new();
+    for batch in ids.chunks(2_000) {
+        let page = server.online(batch).await;
+        assert_eq!(page.len(), 250);
+        states.extend(page);
+    }
+    assert_eq!(states.len(), 5_000);
+    for count in [2_001, 40_000] {
+        let mut oversized = server.ws().await;
+        let mut msg = RendezvousMessage::new();
+        msg.set_online_request(OnlineRequest {
+            peers: ids[..count].iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        });
+        send(&mut oversized, msg).await;
+        assert!(matches!(
+            timeout(Duration::from_secs(3), oversized.next()).await.unwrap(),
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+    }
 
     // The start of a 2 MiB WebSocket frame.
     let mut ws = server.ws().await;

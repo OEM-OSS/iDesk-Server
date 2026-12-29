@@ -23,7 +23,7 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -49,6 +49,7 @@ pub const MAX_SESSION_KEY_LEN: usize = 256;
 
 pub struct Route<S> {
     peer_id: String,
+    pub target_ip: IpAddr,
     expires: Instant,
     to_peer: u32,
     to_controller: u32,
@@ -72,15 +73,18 @@ impl<S> Routes<S> {
     /// Open or renew the route for a controller connection offering to
     /// `peer_id`. A retry of the same request renews it; an offer to another
     /// device from the same connection replaces it. False when full.
-    pub fn open(&mut self, addr: SocketAddr, peer_id: &str, now: Instant) -> bool {
+    pub fn open(&mut self, addr: SocketAddr, peer_id: &str, target_ip: IpAddr, now: Instant) -> bool {
         if let Some(route) = self.map.get_mut(&addr) {
-            if route.peer_id == peer_id {
+            if route.peer_id == peer_id && route.expires > now
+                && crate::punch::same_host(route.target_ip, target_ip)
+            {
                 route.expires = now + ROUTE_TTL;
                 return true;
             }
             self.map.remove(&addr);
         }
-        let same_ip = |map: &HashMap<SocketAddr, Route<S>>| map.keys().filter(|a| a.ip() == addr.ip()).count();
+        let same_ip = |map: &HashMap<SocketAddr, Route<S>>| map.keys()
+            .filter(|a| crate::punch::same_host(a.ip(), addr.ip())).count();
         if self.map.len() >= MAX_ROUTES || same_ip(&self.map) >= MAX_ROUTES_PER_IP {
             self.map.retain(|_, r| r.expires > now);
             if self.map.len() >= MAX_ROUTES || same_ip(&self.map) >= MAX_ROUTES_PER_IP {
@@ -91,6 +95,7 @@ impl<S> Routes<S> {
             addr,
             Route {
                 peer_id: peer_id.to_owned(),
+                target_ip,
                 expires: now + ROUTE_TTL,
                 to_peer: 0,
                 to_controller: 0,
@@ -124,9 +129,10 @@ impl<S> Routes<S> {
     }
 
     /// May a candidate be delivered to the controller at `addr`?
-    pub fn allow_to_controller(&mut self, addr: SocketAddr, now: Instant) -> bool {
+    pub fn allow_to_controller(&mut self, addr: SocketAddr, sender: IpAddr, now: Instant) -> bool {
         match self.get(addr, now) {
-            Some(r) if r.to_controller < MAX_CANDIDATES => {
+            Some(r) if crate::punch::same_host(r.target_ip, sender)
+                && r.to_controller < MAX_CANDIDATES => {
                 r.to_controller += 1;
                 true
             }
@@ -157,35 +163,60 @@ mod tests {
     fn only_the_offering_connection_reaches_only_its_device() {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
-        assert!(r.open(addr(1), "123456789", now));
+        assert!(r.open(addr(1), "123456789", addr(9).ip(), now));
         assert!(r.allow_to_peer(addr(1), "123456789", now));
         assert!(!r.allow_to_peer(addr(1), "987654321", now));
         assert!(!r.allow_to_peer(addr(2), "123456789", now));
-        assert!(r.allow_to_controller(addr(1), now));
-        assert!(!r.allow_to_controller(addr(2), now));
+        assert!(r.allow_to_controller(addr(1), addr(9).ip(), now));
+        assert!(!r.allow_to_controller(addr(2), addr(9).ip(), now));
+    }
+
+    #[test]
+    fn rejected_senders_never_spend_the_candidate_budget() {
+        let now = Instant::now();
+        let mut routes = Routes::<()>::default();
+        let target = "2001:db8:1:1::1".parse().unwrap();
+        assert!(routes.open(addr(1), "target", target, now));
+        for _ in 0..=MAX_CANDIDATES {
+            assert!(!routes.allow_to_controller(addr(1), "2001:db8:1:2::2".parse().unwrap(), now));
+        }
+        for _ in 0..MAX_CANDIDATES {
+            assert!(routes.allow_to_controller(addr(1), "2001:db8:1:1::2".parse().unwrap(), now));
+        }
+        assert!(!routes.allow_to_controller(addr(1), target, now));
+    }
+
+    #[test]
+    fn ipv6_route_capacity_is_per_prefix() {
+        let now = Instant::now();
+        let mut routes = Routes::<()>::default();
+        for i in 0..=MAX_ROUTES_PER_IP {
+            let source = format!("[2001:db8:1::{i:x}]:1234").parse().unwrap();
+            assert_eq!(routes.open(source, "a", addr(1).ip(), now), i < MAX_ROUTES_PER_IP);
+        }
     }
 
     #[test]
     fn candidates_are_capped_per_direction() {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
-        r.open(addr(1), "1", now);
+        r.open(addr(1), "1", addr(9).ip(), now);
         for _ in 0..MAX_CANDIDATES {
             assert!(r.allow_to_peer(addr(1), "1", now));
-            assert!(r.allow_to_controller(addr(1), now));
+            assert!(r.allow_to_controller(addr(1), addr(9).ip(), now));
         }
         assert!(!r.allow_to_peer(addr(1), "1", now));
-        assert!(!r.allow_to_controller(addr(1), now));
+        assert!(!r.allow_to_controller(addr(1), addr(9).ip(), now));
     }
 
     #[test]
     fn a_retry_renews_and_keeps_the_sink() {
         let now = Instant::now();
         let mut r = Routes::<u8>::default();
-        r.open(addr(1), "1", now);
+        r.open(addr(1), "1", addr(9).ip(), now);
         r.get(addr(1), now).unwrap().sink = Some(7);
         let later = now + ROUTE_TTL - Duration::from_secs(1);
-        assert!(r.open(addr(1), "1", later));
+        assert!(r.open(addr(1), "1", addr(9).ip(), later));
         let r1 = r.get(addr(1), later + Duration::from_secs(5)).unwrap();
         assert_eq!(r1.sink, Some(7));
     }
@@ -194,8 +225,8 @@ mod tests {
     fn an_offer_to_another_device_replaces_the_route() {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
-        r.open(addr(1), "1", now);
-        r.open(addr(1), "2", now);
+        r.open(addr(1), "1", addr(9).ip(), now);
+        r.open(addr(1), "2", addr(9).ip(), now);
         assert!(!r.allow_to_peer(addr(1), "1", now));
         assert!(r.allow_to_peer(addr(1), "2", now));
     }
@@ -204,9 +235,9 @@ mod tests {
     fn routes_expire() {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
-        r.open(addr(1), "1", now);
+        r.open(addr(1), "1", addr(9).ip(), now);
         assert!(!r.contains(addr(1), now + ROUTE_TTL));
-        assert!(!r.allow_to_controller(addr(1), now + ROUTE_TTL));
+        assert!(!r.allow_to_controller(addr(1), addr(9).ip(), now + ROUTE_TTL));
     }
 
     #[test]
@@ -214,11 +245,11 @@ mod tests {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
         for port in 0..MAX_ROUTES_PER_IP as u16 {
-            assert!(r.open(addr(port), "1", now));
+            assert!(r.open(addr(port), "1", addr(9).ip(), now));
         }
-        assert!(!r.open(addr(60000), "1", now));
-        assert!(r.open(SocketAddr::from(([198, 51, 100, 9], 1)), "1", now));
-        assert!(r.open(addr(60000), "1", now + ROUTE_TTL));
+        assert!(!r.open(addr(60000), "1", addr(9).ip(), now));
+        assert!(r.open(SocketAddr::from(([198, 51, 100, 9], 1)), "1", addr(9).ip(), now));
+        assert!(r.open(addr(60000), "1", addr(9).ip(), now + ROUTE_TTL));
     }
 
     #[test]
@@ -226,10 +257,10 @@ mod tests {
         let now = Instant::now();
         let mut r = Routes::<()>::default();
         for i in 0..MAX_ROUTES {
-            assert!(r.open(SocketAddr::from(([10, 0, (i >> 8) as u8, i as u8], 1)), "1", now));
+            assert!(r.open(SocketAddr::from(([10, 0, (i >> 8) as u8, i as u8], 1)), "1", addr(9).ip(), now));
         }
-        assert!(!r.open(addr(1), "1", now));
-        assert!(r.open(addr(1), "1", now + ROUTE_TTL));
+        assert!(!r.open(addr(1), "1", addr(9).ip(), now));
+        assert!(r.open(addr(1), "1", addr(9).ip(), now + ROUTE_TTL));
         assert_eq!(r.len(), 1);
     }
 }

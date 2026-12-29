@@ -257,6 +257,16 @@ async fn offer_answer_and_candidates_travel_between_the_two() {
     assert_eq!(ph.controlled_context.conn_audit_ref, "cd1/punch-webrtc");
 
     // The device trickles over a connection of its own, which stays open.
+    let mut stranger = Conn::open(PORT_EXCHANGE, CONTROLLER_IP, Some(&pk)).await;
+    stranger.send(candidate("", &ph.socket_addr, "forged")).await;
+    assert!(controller.recv(300).await.is_none());
+    let mut wrong = Conn::open(PORT_EXCHANGE, DEVICE_IP, Some(&pk)).await;
+    let mut answer = RendezvousMessage::new();
+    answer.set_punch_hole_sent(PunchHoleSent {
+        socket_addr: ph.socket_addr.clone(), id: bystander.id.clone(), ..Default::default()
+    });
+    wrong.send(answer).await;
+    assert!(controller.recv(300).await.is_none());
     let mut trickle = Conn::open(PORT_EXCHANGE, DEVICE_IP, Some(&pk)).await;
     trickle.send(candidate("", &ph.socket_addr, "device-1")).await;
     expect_candidate(controller.recv(3000).await, "device-1");
