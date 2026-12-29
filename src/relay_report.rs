@@ -142,6 +142,28 @@ async fn run(
     instance_uid: Option<String>,
     node: Option<Arc<Node>>,
 ) {
+    // Shutdown must interrupt both backoff and an in-flight batch. Legacy
+    // relays have no managed boot and keep the original lifetime.
+    if let Some(node) = node.as_deref() {
+        if node.superseded() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = node.wait_for_supersession() => {}
+            _ = send_reports(url, secret, instance_uid, Some(node)) => {}
+        }
+    } else {
+        send_reports(url, secret, instance_uid, None).await;
+    }
+}
+
+async fn send_reports(
+    url: String,
+    secret: String,
+    instance_uid: Option<String>,
+    node: Option<&Node>,
+) {
     let mut headers = reqwest::header::HeaderMap::new();
     let endpoint = if let Some(uid) = instance_uid {
         let Ok(instance) = reqwest::header::HeaderValue::from_str(&uid) else {
@@ -149,7 +171,7 @@ async fn run(
             return;
         };
         headers.insert("x-idesk-instance", instance);
-        if let Some(node) = &node {
+        if let Some(node) = node {
             let Ok(boot) = reqwest::header::HeaderValue::from_str(&node.boot_id) else {
                 log::error!("Relay node: invalid boot header");
                 return;
@@ -171,7 +193,7 @@ async fn run(
     let mut delay = EVERY;
     loop {
         tokio::time::sleep(delay).await;
-        let generation = if let Some(node) = &node {
+        let generation = if let Some(node) = node {
             let Some(generation) = node.report_generation() else {
                 // Leave the bounded queue intact while revoked or rebinding.
                 delay = EVERY;
@@ -190,7 +212,7 @@ async fn run(
         }
         let results = report::send(&client, &endpoint, &secret, "sessions", &batch).await;
         if node.is_some() && results.contains(&Outcome::Denied) {
-            if let Some(node) = &node {
+            if let Some(node) = node {
                 node.report_denied(generation);
             }
             delay = (delay * 2).min(Duration::from_secs(MAX_BACKOFF));
@@ -227,6 +249,34 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supersession_releases_the_node_while_reporting_is_paused() {
+        use crate::{relay_node::config::Settings, relay_server::RelayControl};
+        use hbb_common::futures_util::poll;
+
+        let temp = tempfile::tempdir().unwrap();
+        let control = Arc::new(RelayControl::new(true));
+        let settings = Settings {
+            url: "https://console.example".into(),
+            uid: uuid::Uuid::from_u128(1).to_string(),
+            token: "x".repeat(48),
+            dir: temp.path().join("relay"),
+        };
+        let node = Node::prepare(settings, None, 21117, "", control.clone()).unwrap();
+        assert!(node.report_generation().is_none());
+        let worker = run(
+            "https://console.example".into(),
+            "x".repeat(48),
+            Some(uuid::Uuid::from_u128(2).to_string()),
+            Some(node.clone()),
+        );
+        tokio::pin!(worker);
+        assert!(poll!(&mut worker).is_pending());
+        control.supersede();
+        hbb_common::timeout(1000, worker).await.unwrap();
+        assert_eq!(Arc::strong_count(&node), 1);
+    }
 
     #[test]
     fn reports_obey_console_limits() {

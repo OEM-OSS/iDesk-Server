@@ -1,6 +1,6 @@
 //! The first registration and every restart must present the same instance.
 use super::config::{check_directory, checked_uid, fingerprint, hex, read_private, Config, Settings};
-use hbb_common::{anyhow::Context, bail, ResultType};
+use hbb_common::{anyhow::Context, bail, log, ResultType};
 use serde_derive::{Deserialize, Serialize};
 use sodiumoxide::crypto::auth::hmacsha256;
 use std::{
@@ -113,29 +113,61 @@ impl Snapshot {
     }
 
     pub fn save(&self, dir: &Path) -> ResultType<()> {
-        let data = serde_json::to_vec(self)?;
-        if data.len() > MAX_BODY {
-            bail!("Node snapshot exceeds size limit");
-        }
-        let tmp = write_private(dir, &data)?;
-        tmp.persist(dir.join(SNAPSHOT)).map_err(|e| e.error)?;
-        sync_directory(dir).context("Failed to sync node directory")
+        Writer::acquire(dir)?.save(self)
     }
 }
 
-// When a disabled/revoked replacement cannot be written, remove the
-// previous enabled snapshot so a restart cannot silently reopen the node.
-pub(super) fn invalidate(dir: &Path) -> io::Result<()> {
-    match fs::remove_file(dir.join(SNAPSHOT)) {
-        Ok(()) => sync_directory(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+// Keep the lock across ownership checks, atomic replacement and any
+// invalidation. The snapshot and even instance_uid can change inodes.
+pub(super) struct Writer<'a> {
+    dir: &'a Path,
+    _lock: fs::File,
+}
+
+impl<'a> Writer<'a> {
+    pub(super) fn acquire(dir: &'a Path) -> ResultType<Self> {
+        #[cfg(unix)]
+        let file = fs::File::open(dir)?;
+        // Windows file locks also block readers of the locked range.
+        #[cfg(not(unix))]
+        let file = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).open(dir.join("node_snapshot.lock"))?;
+        // Never wait on another process while holding the node state mutex.
+        file.try_lock()?;
+        Ok(Self { dir, _lock: file })
+    }
+
+    pub(super) fn save(&self, snapshot: &Snapshot) -> ResultType<()> {
+        let data = serde_json::to_vec(snapshot)?;
+        if data.len() > MAX_BODY {
+            bail!("Node snapshot exceeds size limit");
+        }
+        let tmp = write_private(self.dir, &data)?;
+        tmp.persist(self.dir.join(SNAPSHOT)).map_err(|e| e.error)?;
+        sync_directory(self.dir).context("Failed to sync node directory")
+    }
+
+    // When a disabled/revoked replacement cannot be written, remove the
+    // previous enabled snapshot so a restart cannot silently reopen the node.
+    pub(super) fn discard_stale(&self) {
+        let result = match fs::remove_file(self.dir.join(SNAPSHOT)) {
+            Ok(()) => sync_directory(self.dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if result.is_err() {
+            log::error!("Relay node: cannot invalidate previous snapshot, check storage before restart");
+        } else {
+            log::warn!("Relay node: invalidated previous snapshot after failed save");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{relay_node::Node, relay_server::RelayControl};
+    use std::sync::Arc;
 
     #[test]
     fn interrupted_registration_reuses_identity_and_never_overwrites_damage() {
@@ -148,10 +180,8 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(INSTANCE)).unwrap(), "damaged");
     }
 
-    #[test]
-    fn snapshots_are_bound_to_the_registration_and_keep_revocation() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut settings = Settings {
+    fn saved_config(temp: &tempfile::TempDir) -> (Settings, String, Snapshot) {
+        let settings = Settings {
             url: "https://example.org".into(),
             uid: uuid::Uuid::new_v4().to_string(),
             dir: temp.path().join("relay"),
@@ -166,8 +196,15 @@ mod tests {
             "limits": {"single":128, "total":1024, "slowDown":true,
                        "slowAfter":30, "slowAbove":66, "slowTo":32}
         })).unwrap();
-        let mut snapshot = Snapshot::new(&settings, &instance, cfg).unwrap();
+        let snapshot = Snapshot::new(&settings, &instance, cfg).unwrap();
         snapshot.save(&settings.dir).unwrap();
+        (settings, instance, snapshot)
+    }
+
+    #[test]
+    fn snapshots_are_bound_to_the_registration_and_keep_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut settings, instance, mut snapshot) = saved_config(&temp);
         snapshot.revoked = true;
         snapshot.save(&settings.dir).unwrap();
         assert!(Snapshot::load(&settings, &instance).unwrap().unwrap().revoked);
@@ -182,5 +219,61 @@ mod tests {
         settings.url = "https://example.org".into();
         fs::write(path, "{broken").unwrap();
         assert!(Snapshot::load(&settings, &instance).is_err());
+    }
+
+    #[test]
+    fn ordinary_denial_preserves_another_token_or_instances_snapshot() {
+        for rotate_instance in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (settings, instance, saved) = saved_config(&temp);
+            let control = Arc::new(RelayControl::new(true));
+            let node = Node::prepare(settings, None, 21117, "", control.clone()).unwrap();
+            control.apply(&saved.config);
+            assert!(control.accepting_new_pairs());
+
+            let replacement = Settings {
+                dir: node.settings.dir.clone(),
+                url: node.settings.url.clone(),
+                uid: node.settings.uid.clone(),
+                token: if rotate_instance { node.settings.token.clone() } else { "b".repeat(48) },
+            };
+            let uid = if rotate_instance {
+                fs::remove_file(replacement.dir.join(INSTANCE)).unwrap();
+                instance_uid(&replacement.dir).unwrap()
+            } else {
+                instance
+            };
+            let mut cfg = saved.config;
+            cfg.config_version += 1;
+            Snapshot::new(&replacement, &uid, cfg).unwrap().save(&replacement.dir).unwrap();
+            let path = replacement.dir.join(SNAPSHOT);
+            let before = fs::read(&path).unwrap();
+
+            node.deny();
+            assert!(!control.accepting_new_pairs());
+            assert!(node.state().saved.as_ref().unwrap().revoked);
+            assert_eq!(node.state().denied_generation, 1);
+            assert!(!node.superseded());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            node.discard_stale();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!Snapshot::load(&replacement, &uid).unwrap().unwrap().revoked);
+        }
+    }
+
+    #[test]
+    fn busy_volume_pauses_locally_then_retries_revocation_on_the_next_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let (settings, instance, saved) = saved_config(&temp);
+        let control = Arc::new(RelayControl::new(true));
+        let node = Node::prepare(settings, None, 21117, "", control.clone()).unwrap();
+        control.apply(&saved.config);
+        let writer = Writer::acquire(&node.settings.dir).unwrap();
+        node.deny();
+        assert!(!control.accepting_new_pairs());
+        assert!(!Snapshot::load(&node.settings, &instance).unwrap().unwrap().revoked);
+        drop(writer);
+        node.deny();
+        assert!(Snapshot::load(&node.settings, &instance).unwrap().unwrap().revoked);
     }
 }

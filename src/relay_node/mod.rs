@@ -98,7 +98,7 @@ impl Node {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn superseded(&self) -> bool {
+    pub(crate) fn superseded(&self) -> bool {
         self.state().superseded
     }
 
@@ -131,23 +131,39 @@ impl Node {
         current.denied_generation = current.denied_generation.wrapping_add(1);
         current.reporting = false;
         self.register_again.notify_one();
-        if let Some(saved) = current.saved.as_mut() {
-            if saved.revoked {
-                return;
-            }
-            saved.revoked = true;
-            if saved.save(&self.settings.dir).is_err() {
-                self.discard_stale();
+        log::warn!("Relay node: access denied, new pairs paused");
+        let Some(saved) = current.saved.as_mut() else { return };
+        saved.revoked = true;
+        let Some((writer, mut disk)) = self.lock_owned_snapshot() else { return };
+        if disk.revoked {
+            return;
+        }
+        disk.revoked = true;
+        if writer.save(&disk).is_err() {
+            writer.discard_stale();
+        }
+    }
+
+    // An ordinary denial can arrive after the volume was reused by a new
+    // token or instance. Never trust the old in-memory copy for disk writes.
+    fn lock_owned_snapshot(&self) -> Option<(snapshot::Writer<'_>, Snapshot)> {
+        let Ok(writer) = snapshot::Writer::acquire(&self.settings.dir) else {
+            log::error!("Relay node: cannot lock snapshot, check storage before restart");
+            return None;
+        };
+        match Snapshot::load(&self.settings, &self.instance) {
+            Ok(Some(disk)) => Some((writer, disk)),
+            Ok(None) => None,
+            Err(_) => {
+                log::warn!("Relay node: cannot verify ownership, leaving snapshot untouched");
+                None
             }
         }
-        log::warn!("Relay node: access denied, new pairs paused");
     }
 
     fn discard_stale(&self) {
-        if snapshot::invalidate(&self.settings.dir).is_err() {
-            log::error!("Relay node: cannot invalidate previous snapshot, check storage before restart");
-        } else {
-            log::warn!("Relay node: invalidated previous snapshot after failed save");
+        if let Some((writer, _)) = self.lock_owned_snapshot() {
+            writer.discard_stale();
         }
     }
 

@@ -66,6 +66,10 @@ struct Heartbeat<'a> {
 }
 
 impl Node {
+    pub(crate) async fn wait_for_supersession(&self) {
+        self.control.superseded().await;
+    }
+
     pub(super) fn heartbeat_context(&self) -> Option<(u64, u64, String)> {
         let state = self.state();
         let lease = state.binding.lease()?;
@@ -87,7 +91,7 @@ impl Node {
             state.superseded = true;
             state.binding.pause();
             state.reporting = false;
-            self.control.pause();
+            self.control.supersede();
             self.register_again.notify_one();
             log::warn!("Relay node: boot superseded, draining existing pairs");
             return INTERVAL;
