@@ -6,6 +6,7 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
+use crate::common::admission::{ip_key, retry_accept, Permit, Quota};
 use crate::relay_node::{
     config::{Config, Settings},
     metrics::{Counters, COUNTERS},
@@ -26,7 +27,7 @@ use hbb_common::{
         self,
         io::AsyncReadExt,
         net::{TcpListener, TcpStream},
-        sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
+        sync::{Mutex, RwLock},
         time::{interval, Duration},
     },
     ResultType,
@@ -60,6 +61,8 @@ struct Waiting {
 // Match an existing waiter even at capacity. Only new waiters consume
 // quota, using the verified WebSocket client address behind a proxy.
 const MAX_HANDSHAKES: usize = 1024;
+const MAX_HANDSHAKES_PER_IP: usize = 64;
+const REQUEST_RELAY_TIMEOUT_MS: u64 = 10_000;
 const MAX_WAITING: usize = 4096;
 const MAX_WAITING_PER_IP: usize = 128;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,7 +89,7 @@ impl<'a> Waiters<'a> {
     }
 
     fn insert(&mut self, uuid: String, waiting: Waiting) -> bool {
-        let ip = crate::common::norm_ip(waiting.addr.ip());
+        let ip = ip_key(waiting.addr.ip());
         if self.by_uuid.len() >= MAX_WAITING
             || self.by_ip.get(&ip).copied().unwrap_or_default() >= MAX_WAITING_PER_IP
             || self.by_uuid.contains_key(&uuid)
@@ -100,7 +103,7 @@ impl<'a> Waiters<'a> {
     }
 
     fn release(by_ip: &mut HashMap<IpAddr, usize>, waiting: &Waiting) {
-        let ip = crate::common::norm_ip(waiting.addr.ip());
+        let ip = ip_key(waiting.addr.ip());
         if let Some(count) = by_ip.get_mut(&ip) {
             *count -= 1;
             if *count == 0 {
@@ -132,7 +135,7 @@ impl<'a> Waiters<'a> {
 
 lazy_static::lazy_static! {
     static ref PEERS: Mutex<Waiters<'static>> = Mutex::new(Waiters::new(&COUNTERS));
-    static ref HANDSHAKES: Arc<Semaphore> = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    static ref HANDSHAKES: Arc<Quota> = Quota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -228,7 +231,7 @@ impl RelayControl {
 struct Handshake {
     control: Arc<RelayControl>,
     generation: usize,
-    permit: OwnedSemaphorePermit,
+    permit: Permit,
 }
 
 const BLACKLIST_FILE: &str = "blacklist.txt";
@@ -343,53 +346,47 @@ pub async fn start_with_bind(
     )
 }
 
+fn scaled_limit(raw: &str, scale: f64) -> Option<usize> {
+    let value = raw.parse::<f64>().ok()? * scale;
+    (value.is_finite() && value >= 1.0 && value < usize::MAX as f64)
+        .then(|| value as usize)
+}
+
+fn start_delay(raw: &str) -> Option<usize> {
+    raw.parse::<usize>().ok()?.checked_mul(1_000).filter(|v| *v > 0)
+}
+
 fn check_params() {
-    let tmp = crate::common::get_arg("DOWNGRADE_THRESHOLD")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        DOWNGRADE_THRESHOLD_100.store((tmp * 100.) as _, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("DOWNGRADE_THRESHOLD"), 100.0) {
+        DOWNGRADE_THRESHOLD_100.store(value, Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_THRESHOLD: {}",
         DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100.
     );
-    let tmp = crate::common::get_arg("DOWNGRADE_START_CHECK")
-        .parse::<usize>()
-        .unwrap_or(0);
-    if tmp > 0 {
-        DOWNGRADE_START_CHECK.store(tmp * 1000, Ordering::SeqCst);
+    if let Some(value) = start_delay(&crate::common::get_arg("DOWNGRADE_START_CHECK")) {
+        DOWNGRADE_START_CHECK.store(value, Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_START_CHECK: {}s",
         DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000
     );
-    let tmp = crate::common::get_arg("LIMIT_SPEED")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        LIMIT_SPEED.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("LIMIT_SPEED"), 1_048_576.0) {
+        LIMIT_SPEED.store(value, Ordering::SeqCst);
     }
     log::info!(
         "LIMIT_SPEED: {}Mb/s",
         LIMIT_SPEED.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("TOTAL_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        TOTAL_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("TOTAL_BANDWIDTH"), 1_048_576.0) {
+        TOTAL_BANDWIDTH.store(value, Ordering::SeqCst);
     }
-
     log::info!(
         "TOTAL_BANDWIDTH: {}Mb/s",
         TOTAL_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("SINGLE_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        SINGLE_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("SINGLE_BANDWIDTH"), 1_048_576.0) {
+        SINGLE_BANDWIDTH.store(value, Ordering::SeqCst);
     }
     log::info!(
         "SINGLE_BANDWIDTH: {}Mb/s",
@@ -487,10 +484,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("downgrade-threshold" | "dt") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        DOWNGRADE_THRESHOLD_100.store((v * 100.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 100.0) {
+                    DOWNGRADE_THRESHOLD_100.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -501,10 +496,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("downgrade-start-check" | "t") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<usize>() {
-                    if v > 0 {
-                        DOWNGRADE_START_CHECK.store(v * 1000, Ordering::SeqCst);
-                    }
+                if let Some(value) = start_delay(v) {
+                    DOWNGRADE_START_CHECK.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!("{}s\n", DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000);
@@ -512,10 +505,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("limit-speed" | "ls") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        LIMIT_SPEED.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    LIMIT_SPEED.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -526,11 +517,9 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("total-bandwidth" | "tb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        TOTAL_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                        control.limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    TOTAL_BANDWIDTH.store(value, Ordering::SeqCst);
+                    control.limiter.set_speed_limit(value as _);
                 }
             } else {
                 res = format!(
@@ -541,10 +530,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("single-bandwidth" | "sb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        SINGLE_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    SINGLE_BANDWIDTH.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -604,6 +591,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("listener.accept failed: {}", err);
                        break;
                     }
@@ -616,6 +604,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, true).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("listener2.accept failed: {}", err);
                        break;
                     }
@@ -628,6 +617,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("console listener.accept failed: {}", err);
                        break;
                     }
@@ -645,9 +635,11 @@ async fn handle_connection(
     ws: bool,
 ) {
     let ip = crate::common::norm_ip(addr.ip());
+    let Some(permit) = HANDSHAKES.acquire(ip) else { return };
     if !ws && ip.is_loopback() {
         let control = control.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = stream;
             let mut buffer = [0; 1024];
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
@@ -670,7 +662,6 @@ async fn handle_connection(
         log::info!("{} blocked", ip);
         return;
     }
-    let Ok(permit) = HANDSHAKES.clone().try_acquire_owned() else { return };
     let key = key.to_owned();
     let handshake = Handshake { control: control.clone(), generation, permit };
     tokio::spawn(async move {
@@ -683,7 +674,7 @@ async fn make_pair(
     mut addr: SocketAddr,
     key: &str,
     ws: bool,
-    handshake: Handshake,
+    mut handshake: Handshake,
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -703,6 +694,9 @@ async fn make_pair(
             ),
         )
         .await??;
+        if !handshake.permit.reassign(addr.ip()) {
+            return Ok(());
+        }
         if BLOCKLIST.read().await.get(&addr.ip().to_string()).is_some() {
             log::info!("{} blocked", addr.ip());
             return Ok(());
@@ -722,7 +716,7 @@ async fn make_pair_(
     key: &str,
     handshake: Handshake,
 ) {
-    let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await else { return };
+    let Ok(Some(Ok(bytes))) = timeout(REQUEST_RELAY_TIMEOUT_MS, stream.recv()).await else { return };
     let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
     let Some(rendezvous_message::Union::RequestRelay(rf)) = request.union else { return };
     if !key.is_empty() && rf.licence_key != key {
@@ -811,9 +805,9 @@ async fn relay(
     carried: &mut usize,
 ) -> ResultType<()> {
     let mut tm = std::time::Instant::now();
-    let mut elapsed = 0;
-    let mut total = 0;
-    let mut total_s = 0;
+    let mut elapsed = 0_usize;
+    let mut total = 0_usize;
+    let mut total_s = 0_usize;
     let mut highest_s = 0;
     let mut downgrade: bool = false;
     let mut blacked = listed(&BLACKLIST, ips).await;
@@ -828,7 +822,6 @@ async fn relay(
         tokio::select! {
             res = peer.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -836,19 +829,19 @@ async fn relay(
                         limiter.consume(nb).await;
                     }
                     total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    *carried += bytes.len();
+                    total = total.saturating_add(nb);
+                    total_s = total_s.saturating_add(nb);
+                    *carried = carried.saturating_add(bytes.len());
                     if !bytes.is_empty() {
                         send_timed(stream, bytes.into(), &COUNTERS).await?;
                     }
+                    last_recv_time = std::time::Instant::now();
                 } else {
                     break;
                 }
             },
             res = stream.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -856,12 +849,13 @@ async fn relay(
                         limiter.consume(nb).await;
                     }
                     total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    *carried += bytes.len();
+                    total = total.saturating_add(nb);
+                    total_s = total_s.saturating_add(nb);
+                    *carried = carried.saturating_add(bytes.len());
                     if !bytes.is_empty() {
                         send_timed(&mut **peer, bytes.into(), &COUNTERS).await?;
                     }
+                    last_recv_time = std::time::Instant::now();
                 } else {
                     break;
                 }
@@ -885,7 +879,7 @@ async fn relay(
             if speed > highest_s {
                 highest_s = speed;
             }
-            elapsed += n;
+            elapsed = elapsed.saturating_add(n);
             USAGE.write().await.insert(
                 id.clone(),
                 (elapsed as _, total as _, highest_s as _, speed as _),
@@ -893,7 +887,7 @@ async fn relay(
             total_s = 0;
             if elapsed > rates.after_ms.unwrap_or_else(|| DOWNGRADE_START_CHECK.load(Ordering::SeqCst))
                 && !downgrade
-                && total > elapsed * downgrade_threshold
+                && total > elapsed.saturating_mul(downgrade_threshold)
             {
                 downgrade = true;
                 log::info!(
@@ -1145,13 +1139,23 @@ mod tests {
         fn paired(&mut self) {}
     }
 
+    #[test]
+    fn reject_nonfinite_and_overflowing_relay_limits() {
+        for bad in ["-1", "0", "NaN", "inf", "-inf", "1e100", "1e-100"] {
+            assert_eq!(scaled_limit(bad, 1_048_576.0), None);
+        }
+        assert_eq!(scaled_limit("0.5", 1_048_576.0), Some(524_288));
+        assert_eq!(start_delay(&usize::MAX.to_string()), None);
+        assert_eq!(start_delay("30"), Some(30_000));
+    }
+
     #[tokio::test]
     async fn probe_eof_releases_handshake_without_a_pair() {
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Quota::new(1, 1);
         let handshake = Handshake {
             control: Arc::new(RelayControl::new(false)),
             generation: 0,
-            permit: permits.clone().try_acquire_owned().unwrap(),
+            permit: permits.acquire("192.0.2.1".parse().unwrap()).unwrap(),
         };
         let (stream, remote) = tokio::io::duplex(64);
         let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
@@ -1281,12 +1285,35 @@ mod tests {
     }
 
     #[test]
+    fn rotating_ipv6_interface_ids_does_not_bypass_handshake_or_waiting_limits() {
+        let now = Instant::now();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
+        let quota = Quota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
+        let mut permits = Vec::new();
+        for n in 1..=MAX_WAITING_PER_IP {
+            let addr = format!("[2001:db8:1:2::{n:x}]:1");
+            assert!(peers.insert(n.to_string(), waiting(now, &addr)));
+            let permit = quota.acquire(addr.parse::<SocketAddr>().unwrap().ip());
+            assert_eq!(permit.is_some(), n <= MAX_HANDSHAKES_PER_IP);
+            permits.push(permit);
+        }
+        assert_eq!(REQUEST_RELAY_TIMEOUT_MS, 10_000);
+        assert!(!peers.insert("other".into(), waiting(now, "[2001:db8:1:2::ff]:2")));
+        assert!(peers.take("1", now).is_some());
+        assert!(peers.insert("other".into(), waiting(now, "[2001:db8:1:2::ff]:2")));
+        drop(permits);
+        assert_eq!(quota.available_permits(), MAX_HANDSHAKES);
+    }
+
+    #[test]
     fn waiting_limit_also_applies_across_addresses() {
         let now = Instant::now();
         let counters = Counters::new();
         let mut peers = Waiters::new(&counters);
         for n in 0..MAX_WAITING {
-            let addr = format!("[2001:db8::{n:x}]:1");
+            // Use different /64s to exercise the independent global limit.
+            let addr = format!("[2001:db8:{n:x}::1]:1");
             assert!(peers.insert(n.to_string(), waiting(now, &addr)));
         }
         assert!(!peers.insert("extra".into(), waiting(now, "192.0.2.1:1")));

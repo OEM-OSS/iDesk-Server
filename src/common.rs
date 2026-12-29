@@ -4,6 +4,7 @@
 // CHANGES.md. This file is part of a modified version of rustdesk-server,
 // distributed under the AGPL-3.0 like the original.
 
+pub(crate) mod admission;
 pub(crate) mod report;
 
 use clap::App;

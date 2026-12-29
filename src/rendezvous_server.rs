@@ -26,6 +26,7 @@ use crate::policy;
 use crate::punch::{self, Punches};
 use crate::relay_pool::{RelayPool, Report as RelayReport, Route as RelayRoute, NO_RELAY};
 use crate::webrtc_signal::{self, Routes};
+use crate::common::admission::{retry_accept, Permit, Quota};
 use crate::stream_connection::{
     Connection, Registration, HEARTBEAT_INTERVAL, HEARTBEAT_SECONDS, RECEIVE_TIMEOUT, WRITE_TIMEOUT,
 };
@@ -207,6 +208,13 @@ type Receiver = mpsc::UnboundedReceiver<Data>;
 // backpressure, not a reason to stop servicing heartbeats and accepts.
 const MAX_UDP_REGISTRATIONS: usize = 64;
 type UdpRegistrations = JoinSet<(SocketAddr, register_pk_response::Result)>;
+const MAX_ONLINE_PEERS: usize = 2_000;
+const MAX_SIGNAL_CONNECTIONS: usize = 16_384;
+const MAX_SIGNAL_PER_IP: usize = 512;
+
+static SIGNAL_CONNECTIONS: Lazy<Arc<Quota>> =
+    Lazy::new(|| Quota::new(MAX_SIGNAL_CONNECTIONS, MAX_SIGNAL_PER_IP));
+
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 
@@ -753,6 +761,7 @@ impl RendezvousServer {
                             self.handle_listener2(stream, addr).await;
                         }
                         Err(err) => {
+                           if retry_accept(&err).await { continue; }
                            log::error!("listener2.accept failed: {}", err);
                            return LoopFailure::Listener2;
                         }
@@ -765,6 +774,7 @@ impl RendezvousServer {
                             self.handle_listener2(stream, addr).await;
                         }
                         Err(err) => {
+                           if retry_accept(&err).await { continue; }
                            log::error!("console listener.accept failed: {}", err);
                            return LoopFailure::ConsoleListener;
                         }
@@ -777,6 +787,7 @@ impl RendezvousServer {
                             self.handle_listener(stream, addr, key, true).await;
                         }
                         Err(err) => {
+                           if retry_accept(&err).await { continue; }
                            log::error!("listener3.accept failed: {}", err);
                            return LoopFailure::Listener3;
                         }
@@ -789,6 +800,7 @@ impl RendezvousServer {
                             self.handle_listener(stream, addr, key, false).await;
                         }
                        Err(err) => {
+                           if retry_accept(&err).await { continue; }
                            log::error!("listener.accept failed: {}", err);
                            return LoopFailure::Listener;
                        }
@@ -1082,7 +1094,7 @@ impl RendezvousServer {
     #[inline]
     async fn handle_tcp(
         &mut self,
-        bytes: &[u8],
+        msg_in: RendezvousMessage,
         sink: &mut Option<Sink>,
         addr: SocketAddr,
         peer_ip: IpAddr,
@@ -1090,7 +1102,7 @@ impl RendezvousServer {
         transport: Transport,
     ) -> bool {
         let ws = transport != Transport::Native;
-        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+        {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(mut ph)) => {
                     Self::expect_reply(sink);
@@ -1135,7 +1147,7 @@ impl RendezvousServer {
                             reason
                         );
                         allow_err!(self.send_to_tcp_sync(Self::relay_refusal(reason), addr).await);
-                        return true;
+                        return false;
                     }
                     {
                         let target = rf.id.clone();
@@ -1242,9 +1254,12 @@ impl RendezvousServer {
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, msg_out).await;
-                    return true;
+                    return res == register_pk_response::Result::OK;
                 }
                 Some(rendezvous_message::Union::OnlineRequest(request)) => {
+                    if !Self::valid_online_request(&request.peers) {
+                        return false;
+                    }
                     let mut response = RendezvousMessage::new();
                     response.set_online_response(OnlineResponse {
                         states: self.online_states(request.peers).await.into(),
@@ -1836,6 +1851,10 @@ impl RendezvousServer {
         msg_out
     }
 
+    fn valid_online_request(peers: &[String]) -> bool {
+        peers.len() <= MAX_ONLINE_PEERS && peers.iter().all(|id| id.len() <= MAX_PEER_ID_LEN)
+    }
+
     async fn online_states(&self, peers: Vec<String>) -> BytesMut {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
@@ -1859,6 +1878,9 @@ impl RendezvousServer {
         stream: &mut FramedStream,
         peers: Vec<String>,
     ) -> ResultType<()> {
+        if !Self::valid_online_request(&peers) {
+            return Ok(());
+        }
         let states = self.online_states(peers).await;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_response(OnlineResponse {
@@ -2224,7 +2246,8 @@ impl RendezvousServer {
                 let mut start = ip.map(|x| x.parse::<i32>().unwrap_or(-1)).unwrap_or(-1);
                 if start < 0 {
                     if let Some(ip) = ip {
-                        if let Some((a, b)) = lock.get(ip) {
+                        let ip = blocker_key(ip);
+                        if let Some((a, b)) = lock.get(&ip) {
                             let _ = writeln!(
                                 res,
                                 "{}/{}s {}/{}s",
@@ -2235,7 +2258,7 @@ impl RendezvousServer {
                             );
                         }
                         if fds.next() == Some("-") {
-                            lock.remove(ip);
+                            lock.remove(&ip);
                         }
                     } else {
                         start = 0;
@@ -2243,7 +2266,7 @@ impl RendezvousServer {
                 }
                 if start >= 0 {
                     let mut it = lock.iter();
-                    for i in 0..(start + 10) {
+                    for i in 0..start.saturating_add(10) {
                         let x = it.next();
                         if x.is_none() {
                             break;
@@ -2285,7 +2308,7 @@ impl RendezvousServer {
                 }
                 if start >= 0 {
                     let mut it = lock.iter();
-                    for i in 0..(start + 10) {
+                    for i in 0..start.saturating_add(10) {
                         let x = it.next();
                         if x.is_none() {
                             break;
@@ -2356,10 +2379,12 @@ impl RendezvousServer {
     }
 
     async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr) {
+        let Some(permit) = SIGNAL_CONNECTIONS.acquire(addr.ip()) else { return };
         let mut rs = self.clone();
         let ip = try_into_v4(addr).ip();
         if ip.is_loopback() {
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut stream = stream;
                 let mut buffer = [0; 1024];
                 if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
@@ -2375,7 +2400,9 @@ impl RendezvousServer {
         }
         let mut stream = FramedStream::from(stream, addr);
         *stream.codec_mut() = signal_codec();
+        stream.set_send_timeout(WRITE_TIMEOUT);
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = stream;
             if let Some(Ok(bytes)) = stream.next_timeout(30_000).await {
                 if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
@@ -2399,11 +2426,12 @@ impl RendezvousServer {
     }
 
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
+        let Some(permit) = SIGNAL_CONNECTIONS.acquire(addr.ip()) else { return };
         log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
         let mut rs = self.clone();
         let key = key.to_owned();
         tokio::spawn(async move {
-            allow_err!(rs.handle_listener_inner(stream, addr, &key, ws).await);
+            allow_err!(rs.handle_listener_inner(stream, addr, &key, ws, permit).await);
         });
     }
 
@@ -2413,6 +2441,7 @@ impl RendezvousServer {
         addr: SocketAddr,
         key: &str,
         ws: bool,
+        mut permit: Permit,
     ) -> ResultType<()> {
         // The client address: the TCP peer, or on WebSocket the address a
         // trusted reverse proxy names. Registration, rate limits and the
@@ -2455,6 +2484,9 @@ impl RendezvousServer {
             (Sink::TcpStream(sink), Reader::Tcp(rx), exchange)
         };
         let peer_ip = effective_addr.ip();
+        if !permit.reassign(peer_ip) {
+            return Ok(());
+        }
         // Keep the real client IP for validation, but never key a proxy session
         // by IP:0. Reserve a nonzero address token for its entire lifetime.
         let (connection, mut outbound, mut cancelled) = {
@@ -2509,20 +2541,6 @@ impl RendezvousServer {
                         let mut bytes = match received? { Some(bytes) => bytes, None => break };
                         if let Some(dec) = decrypt.as_mut() {
                             dec.dec(&mut bytes)?;
-                        } else if let Some(secret) = exchange_sk.as_ref() {
-                            match Self::key_exchange_accept(&bytes, secret) {
-                                Some(Ok(cipher)) => {
-                                    // One copy decrypts, the other encrypts: each
-                                    // advances only its own direction's counter.
-                                    decrypt = Some(cipher.clone());
-                                    if let Sink::TcpStream(sink) = &mut writer { sink.encrypt = Some(cipher); }
-                                    connection.set_secure();
-                                    exchange_sk = None;
-                                    continue;
-                                }
-                                Some(Err(err)) => return Err(err),
-                                None => exchange_sk = None,
-                            }
                         }
                         if connection.is_closed() { break; }
                         if bytes.is_empty() {
@@ -2534,6 +2552,16 @@ impl RendezvousServer {
                             continue;
                         }
                         let message = RendezvousMessage::parse_from_bytes(&bytes)?;
+                        if let Some(secret) = exchange_sk.take() {
+                            if let Some(reply) = Self::key_exchange_reply(&message, &secret) {
+                                let cipher = reply?;
+                                decrypt = Some(cipher.clone());
+                                if let Sink::TcpStream(sink) = &mut writer { sink.encrypt = Some(cipher); }
+                                connection.set_secure();
+                                last_received = Instant::now();
+                                continue;
+                            }
+                        }
                         // A stream report can update only the device that
                         // registered on this exact, still-current connection.
                         if let Some(rendezvous_message::Union::RegisterPeer(ref rp)) = message.union {
@@ -2555,24 +2583,28 @@ impl RendezvousServer {
                         if let (Some(old), Some(new)) = (&bound, &registering) {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
-                        let keep = self.handle_tcp(&bytes, &mut sink, connection.addr, peer_ip, key, transport).await;
-                        if let Some(id) = registering {
-                            if let Some(peer) = self.pm.get_in_memory(&id).await {
+                        let keep = self.handle_tcp(message, &mut sink, connection.addr, peer_ip, key, transport).await;
+                        if let Some(ref id) = registering {
+                            if let Some(peer) = self.pm.get_in_memory(id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
                                     log::debug!("Registered stream id={} connection={} ws={}", peer_id_for_log(&id), connection.id, ws);
-                                    bound = Some(id);
+                                    bound = Some(id.clone());
                                 }
                             }
                         }
-                        if let Some(id) = &bound {
-                            if !self.touch_stream(id, connection.id).await { break; }
+                        if keep {
+                            if let Some(id) = &bound {
+                                if !self.touch_stream(id, connection.id).await { break; }
+                            }
+                            last_received = Instant::now();
                         }
-                        last_received = Instant::now();
                         // Flush responses in order before completing a short request.
                         for _ in 0..64 {
                             match outbound.try_recv() { Ok(bytes) => writer.write(bytes).await?, Err(_) => break }
                         }
-                        if !keep && bound.is_none() { break; }
+                        // Registration clients may correct a rejected ID on the
+                        // same socket, but a rejection cannot extend its deadline.
+                        if !keep && bound.is_none() && registering.is_none() { break; }
                     }
                 }
             }
@@ -2654,12 +2686,16 @@ impl RendezvousServer {
     /// `None` means the frame was not a key exchange at all and belongs to the
     /// normal message path; `Some(Err(..))` means it was one and was bad, which
     /// is fatal for the connection.
-    fn key_exchange_accept(bytes: &[u8], offer: &KxOffer) -> Option<ResultType<Encrypt>> {
-        let msg_in = RendezvousMessage::parse_from_bytes(bytes).ok()?;
-        match msg_in.union {
-            Some(rendezvous_message::Union::KeyExchange(ex)) => Some(offer.accept(&ex)),
+    fn key_exchange_reply(msg_in: &RendezvousMessage, offer: &KxOffer) -> Option<ResultType<Encrypt>> {
+        match &msg_in.union {
+            Some(rendezvous_message::Union::KeyExchange(ex)) => Some(offer.accept(ex)),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    fn key_exchange_accept(bytes: &[u8], offer: &KxOffer) -> Option<ResultType<Encrypt>> {
+        Self::key_exchange_reply(&RendezvousMessage::parse_from_bytes(bytes).ok()?, offer)
     }
 
     #[inline]
@@ -3245,6 +3281,15 @@ mod key_exchange_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn online_requests_are_bounded_before_peer_lookup() {
+        let mut peers = vec!["test".to_owned(); super::MAX_ONLINE_PEERS];
+        assert!(super::RendezvousServer::valid_online_request(&peers));
+        peers.push("excess".to_owned());
+        assert!(!super::RendezvousServer::valid_online_request(&peers));
+        assert!(!super::RendezvousServer::valid_online_request(&["x".repeat(super::MAX_PEER_ID_LEN + 1)]));
+    }
+
     use super::*;
 
     #[test]

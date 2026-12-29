@@ -323,6 +323,10 @@ fn prune_ip_changes(map: &mut IpChangesMap) -> usize {
 /// The per-IP registration limits: `max_burst` registrations without a pause
 /// of `IP_BLOCK_DUR`, and `max_ids` distinct IDs a day. At most `max_ips` IPs
 /// are tracked; see `MAX_IP_BLOCKER_ENTRIES`.
+pub(crate) fn blocker_key(ip: &str) -> String {
+    ip.parse().map(|ip| crate::punch::ip_key(ip).to_string()).unwrap_or_else(|_| ip.to_owned())
+}
+
 pub(crate) fn ip_blocker_allows(
     map: &mut IpBlockMap,
     ip: &str,
@@ -331,6 +335,8 @@ pub(crate) fn ip_blocker_allows(
     max_ids: usize,
     max_ips: usize,
 ) -> bool {
+    let key = blocker_key(ip);
+    let ip = key.as_str();
     if !map.contains_key(ip) && map.len() >= max_ips {
         prune_ip_blocker(map);
         if map.len() >= max_ips {
@@ -525,6 +531,15 @@ mod tests {
         assert_eq!(crate::policy::candidates(ip, "prune-policy-b"), vec!["prune-policy-a"]);
         // And an entry inside the policy's window is never idle here.
         assert!(PEER_IDLE_SECS > 2 * 30);
+    }
+
+    #[test]
+    fn registration_limits_share_one_ipv6_prefix() {
+        let mut map = IpBlockMap::new();
+        assert!(ip_blocker_allows(&mut map, "2001:db8:1::1", "a", 1, 100, 10));
+        assert!(!ip_blocker_allows(&mut map, "2001:db8:1::2", "b", 1, 100, 10));
+        assert!(ip_blocker_allows(&mut map, "2001:db8:2::2", "b", 1, 100, 10));
+        assert_eq!(blocker_key("::ffff:192.0.2.1"), "192.0.2.1");
     }
 
     #[test]
