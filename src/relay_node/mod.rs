@@ -25,6 +25,8 @@ struct Current {
     denied_generation: u64,
     registration: u64,
     reporting: bool,
+    // Process-local only. A replacement boot may already own this same volume.
+    superseded: bool,
     // Ephemeral: a saved configuration never authorizes a heartbeat.
     binding: heartbeat::Binding,
 }
@@ -85,6 +87,7 @@ impl Node {
                 denied_generation: 0,
                 registration: 0,
                 reporting: false,
+                superseded: false,
                 binding: heartbeat::Binding::default(),
             }),
             control,
@@ -93,6 +96,10 @@ impl Node {
 
     fn state(&self) -> MutexGuard<'_, Current> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn superseded(&self) -> bool {
+        self.state().superseded
     }
 
     fn deny(&self) {
@@ -116,6 +123,9 @@ impl Node {
     }
 
     fn deny_locked(&self, current: &mut Current) {
+        if current.superseded {
+            return;
+        }
         current.binding.pause();
         self.control.pause();
         current.denied_generation = current.denied_generation.wrapping_add(1);
@@ -147,6 +157,9 @@ impl Node {
         let mut sync = sync::Sync::new(self.clone())?;
         {
             let state = self.state();
+            if state.superseded {
+                hbb_common::bail!("Relay node boot superseded");
+            }
             if let Some(saved) = state.saved.as_ref().filter(|s| !s.revoked) {
                 self.control.apply(&saved.config);
                 log::info!("Relay node: restored configuration version {}", saved.config.config_version);

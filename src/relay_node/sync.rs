@@ -65,7 +65,7 @@ impl Sync {
     }
 
     pub(super) async fn register_until_ready(&mut self) {
-        while !self.registered {
+        while !self.registered && !self.node.superseded() {
             if let Err(error) = self.poll().await {
                 self.retry(error).await;
             }
@@ -76,7 +76,7 @@ impl Sync {
         // Only reached after both listeners are bound. A snapshot alone
         // leaves the sender asleep until this process successfully registers.
         tokio::spawn(heartbeat::run(self.node.clone(), self.client.clone()));
-        loop {
+        while !self.node.superseded() {
             match self.poll().await {
                 Ok(confirmed) => {
                     self.last_error = None;
@@ -101,11 +101,13 @@ impl Sync {
         loop {
             tokio::select! {
                 _ = &mut delay => break,
-                _ = self.node.register_again.notified(), if self.registered => {
+                _ = self.node.register_again.notified() => {
                     // A conflict caught during a GET may already have been
                     // resolved. A leftover permit must not skip backoff.
                     let state = self.node.state();
-                    if state.binding.rebind_requested() || state.saved.as_ref().is_some_and(|s| s.revoked) {
+                    if state.superseded || (self.registered && (state.binding.rebind_requested()
+                        || state.saved.as_ref().is_some_and(|s| s.revoked)))
+                    {
                         break;
                     }
                 }
@@ -114,6 +116,9 @@ impl Sync {
     }
 
     async fn retry(&mut self, error: Failure) {
+        if self.node.superseded() {
+            return;
+        }
         let delay = match error {
             Failure::Throttled(seconds) => self.backoff.max(seconds),
             _ => self.backoff,
@@ -128,9 +133,12 @@ impl Sync {
         self.wait(Duration::from_secs(delay)).await;
     }
 
-    fn request(&mut self) -> (RequestBuilder, u64) {
+    fn request(&mut self) -> Option<(RequestBuilder, u64)> {
         let node = &self.node;
         let mut state = node.state();
+        if state.superseded {
+            return None;
+        }
         let applied = state.saved.as_ref().filter(|s| !s.revoked)
             .map_or(0, |s| s.config.config_version);
         if applied == 0 || state.binding.rebind_requested() {
@@ -176,11 +184,11 @@ impl Sync {
         let request = request.bearer_auth(&node.settings.token)
             .header(header::ACCEPT, "application/json")
             .header("X-IDesk-Instance", node.instance.as_str());
-        (request, state.denied_generation)
+        Some((request, state.denied_generation))
     }
 
     async fn poll(&mut self) -> Result<bool, Failure> {
-        let (request, generation) = self.request();
+        let (request, generation) = self.request().ok_or(Failure::Denied)?;
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let was_registered = self.registered;
         let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
@@ -220,7 +228,7 @@ impl Sync {
 
     fn confirm(&mut self, was_get: bool, generation: u64, supported: bool) -> Result<bool, Failure> {
         let mut state = self.node.state();
-        if state.denied_generation != generation {
+        if state.superseded || state.denied_generation != generation {
             return Err(Failure::Denied);
         }
         if !was_get {
@@ -263,7 +271,7 @@ impl Node {
         let next = Snapshot::new(&self.settings, &self.instance, config)
             .map_err(|_| Failure::Invalid)?;
         let mut state = self.state();
-        if generation != state.denied_generation {
+        if state.superseded || generation != state.denied_generation {
             return Err(Failure::Denied);
         }
         if self.pinned.as_ref().is_some_and(|pin| pin != &next.key_fingerprint) {
@@ -429,7 +437,7 @@ mod tests {
         assert!(node.state().saved.is_some());
         let mut sync = Sync::new(node.clone()).unwrap();
         assert!(node.heartbeat_context().is_none());
-        let register = sync.request().0.build().unwrap();
+        let register = sync.request().unwrap().0.build().unwrap();
         assert_eq!(register.method(), reqwest::Method::POST);
         assert_eq!(register.headers()["x-idesk-boot-id"], node.boot_id.as_str());
         assert_eq!(register.headers()["x-idesk-heartbeat-capability"], "1");
@@ -437,7 +445,7 @@ mod tests {
         assert!(!sync.confirm(false, 0, false).unwrap());
         assert!(!sync.confirm(true, 0, true).unwrap());
         assert!(node.heartbeat_context().is_none());
-        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::POST);
+        assert_eq!(sync.request().unwrap().0.build().unwrap().method(), reqwest::Method::POST);
         // A broken GET-only advertisement must not spin.
         sync.confirm(false, 0, false).unwrap();
         assert!(sync.confirm(true, 0, true).unwrap());
@@ -451,6 +459,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn superseded_boot_drains_without_rebinding_or_touching_the_replacement_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let mut config = initial_config(&node);
+        node.install(config.clone(), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let registration = node.report_generation().unwrap();
+        let (lease, _, _) = node.heartbeat_context().unwrap();
+        let (_, generation) = sync.request().unwrap();
+
+        let replacement = managed_node(&temp);
+        assert_ne!(node.boot_id, replacement.boot_id);
+        config.config_version += 1;
+        replacement.install(config.clone(), 0).unwrap();
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        let mut headers = header::HeaderMap::new();
+        headers.insert("x-idesk-boot-superseded", header::HeaderValue::from_static("1"));
+        node.heartbeat_response(lease, StatusCode::OK, &headers);
+        assert!(!node.superseded());
+        node.heartbeat_response(lease, StatusCode::CONFLICT, &headers);
+        assert!(node.superseded());
+        assert!(!node.control.accepting_new_pairs());
+        assert!(node.heartbeat_context().is_none());
+        assert!(!node.state().binding.rebind_requested());
+        assert!(node.report_generation().is_none());
+        assert!(!node.state().reporting);
+        assert!(sync.request().is_none());
+        assert!(matches!(sync.confirm(true, generation, true), Err(Failure::Denied)));
+        assert!(matches!(sync.confirm(false, generation, true), Err(Failure::Denied)));
+        config.config_version += 1;
+        assert!(matches!(node.install(config, generation), Err(Failure::Denied)));
+        node.report_denied(registration);
+        node.deny();
+        sync.registered = false;
+        assert!(sync.request().is_none());
+        tokio::time::timeout(Duration::from_millis(500), sync.run()).await.unwrap();
+        assert!(!node.control.accepting_new_pairs());
+        assert!(!node.state().saved.as_ref().unwrap().revoked);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(replacement.control.accepting_new_pairs());
+    }
+
+    #[tokio::test]
     async fn heartbeat_conflict_beats_inflight_get_and_an_old_denial_cannot_revoke_a_rebind() {
         let temp = tempfile::tempdir().unwrap();
         let node = managed_node(&temp);
@@ -458,21 +511,29 @@ mod tests {
         let mut sync = Sync::new(node.clone()).unwrap();
         sync.confirm(false, 0, true).unwrap();
         let (lease, _, _) = node.heartbeat_context().unwrap();
-        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::GET);
-        node.heartbeat_response(lease, StatusCode::CONFLICT, None);
+        assert_eq!(sync.request().unwrap().0.build().unwrap().method(), reqwest::Method::GET);
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        let mut headers = header::HeaderMap::new();
+        assert_eq!(node.heartbeat_response(lease, StatusCode::CONFLICT, &headers), Duration::from_secs(10));
+        assert!(!node.superseded());
+        assert!(node.state().binding.rebind_requested());
+        assert!(node.control.accepting_new_pairs());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(node.heartbeat_context().is_none());
         assert!(!sync.confirm(true, 0, true).unwrap());
-        assert_eq!(sync.request().0.build().unwrap().method(), reqwest::Method::POST);
+        assert_eq!(sync.request().unwrap().0.build().unwrap().method(), reqwest::Method::POST);
         assert!(node.heartbeat_context().is_none());
         sync.confirm(false, 0, true).unwrap();
         let (next, _, _) = node.heartbeat_context().unwrap();
         assert_ne!(lease, next);
-        node.heartbeat_response(lease, StatusCode::FORBIDDEN, None);
-        assert_eq!(node.heartbeat_response(next, StatusCode::TOO_MANY_REQUESTS, Some("90")),
+        node.heartbeat_response(lease, StatusCode::FORBIDDEN, &headers);
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("90"));
+        assert_eq!(node.heartbeat_response(next, StatusCode::TOO_MANY_REQUESTS, &headers),
             Duration::from_secs(90));
-        node.heartbeat_response(next, StatusCode::SERVICE_UNAVAILABLE, None);
+        node.heartbeat_response(next, StatusCode::SERVICE_UNAVAILABLE, &headers);
         assert!(node.control.accepting_new_pairs());
-        node.heartbeat_response(next, StatusCode::UNAUTHORIZED, None);
+        node.heartbeat_response(next, StatusCode::UNAUTHORIZED, &headers);
         assert!(!node.control.accepting_new_pairs());
         assert!(node.heartbeat_context().is_none());
         assert!(matches!(sync.confirm(true, 0, true), Err(Failure::Denied)));
