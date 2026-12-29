@@ -137,6 +137,12 @@ fn client_endpoint(value: &str) -> Option<String> {
     relay_endpoint(value, RELAY_PORT as u16)
 }
 
+// A reply can arrive after a node leaves the pool. Compare the advertised
+// endpoints independently of membership, never equating two invalid addresses.
+pub(crate) fn same_endpoint(selected: &str, reply: &str) -> bool {
+    client_endpoint(selected).is_some_and(|endpoint| client_endpoint(reply) == Some(endpoint))
+}
+
 fn node_id(uid: &str) -> Result<Uuid, String> {
     Uuid::parse_str(uid)
         .ok()
@@ -813,6 +819,16 @@ mod tests {
             "schema": 1, "pool_version": config.version,
             "ttl_seconds": 30, "web_blocked": false, "nodes": nodes,
         })
+    }
+
+    #[test]
+    fn comparing_replies_requires_two_valid_matching_endpoints() {
+        assert!(same_endpoint("a.example:21117", "A.EXAMPLE."));
+        assert!(same_endpoint("[2001:db8::1]:21117", "[2001:0db8::1]"));
+        assert!(!same_endpoint("a.example:21118", "a.example"));
+        assert!(!same_endpoint("a.example", "b.example"));
+        assert!(!same_endpoint("", ""));
+        assert!(!same_endpoint("a.example:0", "a.example:0"));
     }
 
     #[test]
