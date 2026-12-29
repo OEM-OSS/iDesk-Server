@@ -363,15 +363,14 @@ impl Controller {
                         // A reply for a removed node must consume its own pending
                         // selection before a generic punch or healthy allocation.
                         3
-                    } else if !pool.managed() || (ack.is_none()
-                        && !(selected_uid.is_some() && pool.uid(*route, address).is_some()))
-                    {
-                        // Direct replies survive an unusable fallback, but an
-                        // active A cannot spend the outstanding selection for B.
-                        1
                     } else {
-                        // Do not let a late relay offer consume a different allocation.
-                        continue;
+                        match ack {
+                            // A nonempty address can belong to a removed node.
+                            // Never spend a healthy selection on that late reply.
+                            None if address.is_empty() || selected_uid.is_none() => 1,
+                            Some(false) if !pool.managed() => 1,
+                            _ => continue,
+                        }
                     }
                 }
                 RelayAttempt::Punch(_) if ack != Some(true) => 2,
@@ -3700,11 +3699,13 @@ mod tests {
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
         let mut controller = Controller { connection, pending: VecDeque::new() };
         let ip = "192.0.2.20".parse().unwrap();
-        for (pool, selected, reply) in [
-            (&empty, "", ""),
-            (&empty, "", "inferred.example"),
-            (&active, "a.example:21117", "b.example"),
-            (&active, "a.example:21117", "manual.example"),
+        for (pool, selected, reply, allow_fallback) in [
+            (&empty, "", "", true),
+            (&empty, "", "inferred.example", true),
+            (&empty, "a.example:21117", "manual.example", true),
+            (&active, "a.example:21117", "", true),
+            (&active, "a.example:21117", "b.example", false),
+            (&active, "a.example:21117", "manual.example", false),
         ] {
             let punch = PunchHoleSent {
                 id: "target".into(), relay_server: reply.into(), ..Default::default()
@@ -3718,10 +3719,16 @@ mod tests {
                 }));
                 assert!(controller.claim(pool, ip, &id, &address, Some(true)).is_none());
                 assert!(controller.claim(pool, ip, &id, &address, Some(false)).is_none());
-                if reply == "b.example" {
-                    // A different live selection is a late reply, not an unusable fallback.
+                if !allow_fallback {
+                    // Neither another live node nor an unknown manual address
+                    // can claim this healthy selection.
                     assert!(controller.claim(pool, ip, &id, &address, None).is_none());
+                    assert_eq!(controller.pending.len(), 1);
+                    assert!(RendezvousServer::direct_fallback(
+                        pool, &controller.pending[0].attempt, address,
+                    ).is_empty());
                     assert!(controller.claim(pool, ip, &id, selected, None).is_some());
+                    assert!(controller.pending.is_empty());
                     continue;
                 }
                 let (_, attempt) = controller.claim(pool, ip, &id, &address, None).unwrap();
@@ -3752,6 +3759,43 @@ mod tests {
     }
 
     #[test]
+    fn removed_or_unknown_direct_replies_cannot_consume_a_healthy_selection() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let ip = "192.0.2.20".parse().unwrap();
+        let route = RelayRoute::Native;
+        for address in ["a.example:21117", "b.example:21117"] {
+            assert!(controller.remember("target", ip, RelayAttempt::Selected {
+                route, address: address.into(), uuid: None,
+            }));
+        }
+        let (_, first) = controller.claim(&pool, ip, "target", "a.example", None).unwrap();
+        assert_eq!(RendezvousServer::direct_fallback(&pool, &first, "a.example".into()), "a.example:21117");
+
+        remove_first_managed_relay(&pool);
+        for stale in ["A.EXAMPLE.:21117", "a.example", "unknown.example", "b.example:21118"] {
+            assert!(pool.uid(route, stale).is_none());
+            assert!(controller.claim(&pool, ip, "target", stale, None).is_none());
+            assert_eq!(controller.pending.len(), 1);
+        }
+        let (_, second) = controller.claim(&pool, ip, "target", "B.EXAMPLE.", None).unwrap();
+        assert_eq!(RendezvousServer::direct_fallback(&pool, &second, "b.example".into()), "b.example:21117");
+        assert!(controller.pending.is_empty());
+    }
+
+    fn remove_first_managed_relay(pool: &RelayPool) {
+        let remaining = serde_json::json!({"schema":1,"version":2,"nodes":[{
+            "uid":"00000000-0000-4000-8000-000000000002", "host":"b.example", "port":21117,
+            "group":"default", "native_enabled":true, "native_ws_enabled":false
+        }]});
+        pool.install(&serde_json::from_value(remaining).unwrap()).unwrap();
+        pool.apply_probe(2, vec![true]);
+        assert!(pool.uid(RelayRoute::Native, "a.example").is_none());
+        assert!(pool.uid(RelayRoute::Native, "b.example").is_some());
+    }
+
+    #[test]
     fn removed_direct_reply_prefers_its_own_pending_selection_over_a_punch_or_healthy_node() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
@@ -3763,12 +3807,7 @@ mod tests {
             }));
         }
         assert!(controller.remember("target", ip, RelayAttempt::Punch(RelayRoute::Native)));
-        let remaining = serde_json::json!({"schema":1,"version":2,"nodes":[{
-            "uid":"00000000-0000-4000-8000-000000000002", "host":"b.example", "port":21117,
-            "group":"default", "native_enabled":true, "native_ws_enabled":false
-        }]});
-        pool.install(&serde_json::from_value(remaining).unwrap()).unwrap();
-        pool.apply_probe(2, vec![true]);
+        remove_first_managed_relay(&pool);
         let (_, attempt) = controller.claim(&pool, ip, "target", "A.EXAMPLE.", None).unwrap();
         assert!(matches!(&attempt, RelayAttempt::Selected { address, .. } if address == "a.example:21117"));
         assert!(RendezvousServer::direct_fallback(&pool, &attempt, "a.example".into()).is_empty());
