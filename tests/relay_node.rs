@@ -186,6 +186,26 @@ fn command(binary: &str, dir: &Path, url: &str) -> Command {
 }
 
 #[test]
+fn preflight_checks_trusted_proxies_for_both_roles() {
+    let dir = fixture();
+    let binary = env!("CARGO_BIN_EXE_idesk-utils");
+    for (value, valid) in [("127.0.0.1/32,::1/128", true), ("127.0.0.1/32,bad", false)] {
+        fs::write(dir.path().join(".env"), format!("TRUSTED_PROXIES={value}\n")).unwrap();
+        let hbbs = Command::new(binary).current_dir(dir.path()).env_clear()
+            .args(["check-config", "hbbs"]).output().unwrap();
+        let hbbr = command(binary, dir.path(), "https://desk.example.com")
+            .args(["check-config", "hbbr"]).env("TRUSTED_PROXIES", value).output().unwrap();
+        for out in [hbbs, hbbr] {
+            assert_eq!(out.status.success(), valid);
+            if !valid {
+                assert!(String::from_utf8_lossy(&out.stderr).contains("invalid trusted proxy"));
+            }
+        }
+    }
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
 fn preflight_is_read_only_and_checks_the_selected_role() {
     let dir = fixture();
     let check = |url| {

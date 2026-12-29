@@ -16,7 +16,12 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    time::Instant,
+};
 
 pub(crate) type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -119,6 +124,7 @@ pub(crate) type LockPeer = Arc<RwLock<Peer>>;
 #[derive(Clone)]
 pub(crate) struct PeerMap {
     map: Arc<RwLock<HashMap<String, LockPeer>>>,
+    release_epoch: Arc<AtomicU64>,
     pub(crate) db: database::Database,
 }
 
@@ -155,6 +161,7 @@ impl PeerMap {
     pub(crate) async fn new(db: &str) -> ResultType<Self> {
         let pm = Self {
             map: Default::default(),
+            release_epoch: Default::default(),
             db: database::Database::new(db).await?,
         };
         Ok(pm)
@@ -211,33 +218,36 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> ResultType<Option<LockPeer>> {
-        let p = self.map.read().await.get(id).cloned();
-        if p.is_some() {
-            return Ok(p);
-        }
-        if let Some(v) = self.db.get_peer(id).await? {
-            let peer = Peer {
-                guid: v.guid,
-                uuid: v.uuid.into(),
-                pk: v.pk.into(),
-                // user: v.user,
-                info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
-                // disabled: v.status == Some(0),
-                ..Default::default()
+        loop {
+            if let Some(peer) = self.get_in_memory(id).await {
+                return Ok(Some(peer));
+            }
+            let epoch = self.release_epoch.load(Ordering::Acquire);
+            let Some(row) = self.db.get_peer(id).await? else {
+                return Ok(None);
             };
-            let peer = Arc::new(RwLock::new(peer));
-            // Another task may have loaded/registered this ID while the DB
-            // read was in flight. Never replace its live connection ownership.
-            let peer = self
-                .map
-                .write()
-                .await
-                .entry(id.to_owned())
-                .or_insert(peer)
-                .clone();
-            return Ok(Some(peer));
+            if let Some(peer) = self.cache_lookup(id, row, epoch).await {
+                return Ok(Some(peer));
+            }
+            // A release raced with this read, possibly for a different ID.
+            // Retry against the current owner instead of reporting a false miss.
         }
-        Ok(None)
+    }
+
+    async fn cache_lookup(&self, id: &str, row: database::Peer, epoch: u64) -> Option<LockPeer> {
+        let peer = Peer {
+            guid: row.guid,
+            uuid: row.uuid.into(),
+            pk: row.pk.into(),
+            info: serde_json::from_str::<PeerInfo>(&row.info).unwrap_or_default(),
+            ..Default::default()
+        };
+        let mut map = self.map.write().await;
+        if self.release_epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        // Never replace the live connection of a concurrent registration.
+        Some(map.entry(id.to_owned()).or_insert_with(|| Arc::new(RwLock::new(peer))).clone())
     }
 
     /// Called under the ID's registration lock. Only an authoritative miss
@@ -256,7 +266,11 @@ impl PeerMap {
     /// `None` when there was nothing to forget, else whether it was online.
     pub(crate) async fn release(&self, id: &str) -> ResultType<Option<bool>> {
         let deleted = self.db.delete_peer(id).await?;
-        let removed = self.map.write().await.remove(id);
+        let removed = {
+            let mut map = self.map.write().await;
+            self.release_epoch.fetch_add(1, Ordering::Release);
+            map.remove(id)
+        };
         let mut online = false;
         if let Some(peer) = removed.as_ref() {
             let mut peer = peer.write().await;
@@ -392,6 +406,29 @@ mod tests {
         for value in ["x\ny", "\r", "\0", "\x1b", "\u{2028}", "\u{2029}"] {
             assert_eq!(peer_id_for_log(value), "<invalid>");
         }
+    }
+
+    #[tokio::test]
+    async fn release_invalidates_a_database_read_before_cache_insertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.sqlite3");
+        let peers = PeerMap::new(path.to_str().unwrap()).await.unwrap();
+        let reader = peers.clone();
+        let id = "123456783";
+        peers.db.insert_peer(id, b"old", &[1; 32], "{}").await.unwrap();
+
+        // Pause a lookup immediately after SQL returns, then release via a clone.
+        let epoch = reader.release_epoch.load(Ordering::Acquire);
+        let row = reader.db.get_peer(id).await.unwrap().unwrap();
+        assert_eq!(peers.release(id).await.unwrap(), Some(false));
+        assert!(reader.cache_lookup(id, row, epoch).await.is_none());
+        assert!(!peers.is_in_memory(id).await);
+        assert!(reader.get(id).await.unwrap().is_none());
+
+        let guid = peers.db.insert_peer(id, b"new", &[2; 32], "{}").await.unwrap();
+        let replacement = reader.get(id).await.unwrap().unwrap();
+        assert_eq!(replacement.read().await.guid, guid);
+        assert!(Arc::ptr_eq(&replacement, &peers.get(id).await.unwrap().unwrap()));
     }
 
     #[tokio::test]

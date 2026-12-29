@@ -30,12 +30,13 @@ fn check_config(args: &[String]) -> ResultType<()> {
                 bail!("Shared PORT must be in 1..=65532 for the relay");
             }
         }
-        return Ok(());
+    } else {
+        common::load_config(None)?;
+        if managed {
+            common::check_key_override(Some("_"))?;
+        }
     }
-    common::load_config(None)?;
-    if managed {
-        common::check_key_override(Some("_"))?;
-    }
+    common::parse_trusted_proxies(&common::get_arg("TRUSTED-PROXIES"))?;
     Ok(())
 }
 
