@@ -156,6 +156,44 @@ impl Snapshot {
     }
 }
 
+// A stable name shared with embedded relay bootstrap. Neither boot IDs nor
+// replaceable snapshot inodes can serialize registration on a shared volume.
+// Keep the empty file in place when the handle is dropped.
+pub(super) fn lock_registration(dir: &Path) -> ResultType<fs::File> {
+    check_directory(dir)?;
+    let path = dir.join(".bootstrap.lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use hbb_common::libc::{O_NOFOLLOW, O_NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(&path)?;
+    file.try_lock()?;
+    let meta = file.metadata()?;
+    let named = path.symlink_metadata()?;
+    if !meta.is_file() || !named.is_file() {
+        bail!("Expected a regular relay registration lock");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1
+            || (meta.dev(), meta.ino()) != (named.dev(), named.ino())
+        {
+            bail!("Expected a private relay registration lock");
+        }
+    }
+    Ok(file)
+}
+
 // Keep the lock across ownership checks, atomic replacement and any
 // invalidation. The snapshot and even instance_uid can change inodes.
 pub(super) struct Writer<'a> {
@@ -218,6 +256,31 @@ mod tests {
         fs::write(dir.join(INSTANCE), "damaged").unwrap();
         assert!(instance_uid(&dir).is_err());
         assert_eq!(fs::read_to_string(dir.join(INSTANCE)).unwrap(), "damaged");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_lock_rejects_linked_or_public_files_without_truncation() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("relay");
+        instance_uid(&dir).unwrap();
+        let path = dir.join(".bootstrap.lock");
+        let other = dir.join("other");
+        fs::write(&other, b"untouched").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(lock_registration(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(lock_registration(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"untouched");
+        drop(lock_registration(&dir).unwrap());
+        assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(lock_registration(&dir).is_err());
     }
 
     fn saved_config(temp: &tempfile::TempDir) -> (Settings, String, Snapshot) {

@@ -2,7 +2,7 @@
 use super::{
     config::Config,
     heartbeat,
-    snapshot::{Observed, Snapshot, Writer, MAX_BODY},
+    snapshot::{lock_registration, Observed, Snapshot, Writer, MAX_BODY},
     Current, Node,
 };
 use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
@@ -209,14 +209,18 @@ impl Sync {
             }
         })?;
         let was_registered = self.registered;
-        if !was_registered {
-            // Registering changes the live boot at the console. Check before
-            // sending, then again on install; neither lock may span the HTTP call.
+        // Only the registration guard spans the HTTP exchange and install.
+        // GET and revocation can still use the short-lived state and writer locks.
+        let _registration = if !was_registered {
+            let guard = lock_registration(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
             let mut state = self.node.state();
             Self::check_generation(&state, generation)?;
             let writer = Writer::acquire(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
             self.node.verify_observation(&mut state, &writer, true)?;
-        }
+            Some(guard)
+        } else {
+            None
+        };
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
         match response.status() {
@@ -735,6 +739,82 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(),
                 if action == "during" { b"edited" } else { b"broken" });
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_boots_cannot_both_register_on_the_same_volume() {
+        const PORT: &str = "IDESK_TEST_COMPETING_BOOT_PORT";
+        const NAME: &str = "relay_node::sync::tests::overlapping_boots_cannot_both_register_on_the_same_volume";
+        if let Ok(port) = std::env::var(PORT) {
+            let port: u16 = port.parse().unwrap();
+            let node = prepare(Settings {
+                url: format!("http://127.0.0.1:{port}"),
+                uid: uuid::Uuid::from_u128(1).to_string(),
+                dir: std::env::current_dir().unwrap(),
+                token: "x".repeat(48),
+            });
+            let mut contender = Sync::new(node.clone()).unwrap();
+            assert!(matches!(tokio::time::timeout(Duration::from_secs(1), contender.poll()).await.unwrap(),
+                Err(Failure::Storage)));
+            assert!(!node.superseded());
+            println!("competing registration deferred");
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = local_node(&temp, &listener);
+        let second = prepare(restart(&first, &first.settings.token));
+        assert_eq!(first.instance, second.instance);
+        assert_ne!(first.boot_id, second.boot_id);
+        let mut winner = Sync::new(first.clone()).unwrap();
+        let mut waiting = Sync::new(second.clone()).unwrap();
+        register_over_http(&mut winner, &listener, async {
+            // Hold back the console reply until an independent process and a
+            // second poller have both tried to register the same empty volume.
+            drop(Writer::acquire(&first.settings.dir).unwrap());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .current_dir(&first.settings.dir)
+                .env(PORT, listener.local_addr().unwrap().port().to_string())
+                .output().unwrap();
+            assert!(output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("competing registration deferred"),
+                "{output:?}");
+            assert!(matches!(tokio::time::timeout(Duration::from_secs(1), waiting.poll()).await.unwrap(),
+                Err(Failure::Storage)));
+            assert!(!second.superseded());
+        }).await.unwrap();
+        let generation = first.report_generation().unwrap();
+        let path = first.settings.dir.join("node_snapshot.json");
+        let saved = std::fs::read(&path).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), waiting.poll()).await.unwrap(),
+            Err(Failure::OwnershipConflict)));
+        assert!(second.superseded() && waiting.request().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert!(first.control.accepting_new_pairs() && first.heartbeat_context().is_some());
+        assert_eq!(first.report_generation(), Some(generation));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_inflight_registration_releases_the_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = local_node(&temp, &listener);
+        let mut sync = Sync::new(node.clone()).unwrap();
+        let mut pending = Box::pin(sync.poll());
+        let socket = tokio::select! {
+            result = &mut pending => panic!("unexpected registration result: {result:?}"),
+            socket = listener.accept() => socket.unwrap().0,
+            _ = sleep(Duration::from_secs(2)) => panic!("missing registration"),
+        };
+        assert!(lock_registration(&node.settings.dir).is_err());
+        drop(pending);
+        drop(socket);
+        register_over_http(&mut sync, &listener, async {}).await.unwrap();
+        assert!(node.control.accepting_new_pairs());
+        drop(lock_registration(&node.settings.dir).unwrap());
     }
 
     #[tokio::test]
