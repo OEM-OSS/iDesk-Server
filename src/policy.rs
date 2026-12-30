@@ -382,7 +382,7 @@ fn prune_seen() {
     by_id.retain(|id, ip| by_ip.get(ip).map_or(false, |ids| ids.contains_key(id)));
 }
 
-/// Routing hint only. Authorization always goes through check_initiator.
+/// Routing hint only. The initiator policy verifies the ticket itself.
 pub(crate) fn has_web_ticket_prefix(token: &str) -> bool {
     matches!(token.split_once('.'), Some((TICKET_PREFIX | BOUND_TICKET_PREFIX, _)))
 }
@@ -446,23 +446,44 @@ fn ticket_tag(s: &str) -> Option<hmacsha256::Tag> {
 /// May the sender of a punch hole or relay request for `target` start a
 /// session? `ip` is the TCP peer address, never a forwarded header.
 pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'static str> {
+    check_initiator_auth(token, ip, target).map(|_| ())
+}
+
+/// Open access and IP matching can authorize a connection. Only a verified
+/// console credential may substitute for the relay key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitiatorAuth {
+    PolicyOnly,
+    ConsoleCredential,
+}
+
+pub(crate) fn check_initiator_auth(
+    token: &str, ip: IpAddr, target: &str,
+) -> Result<InitiatorAuth, &'static str> {
     let (snapshot, secret) = {
         let state = STATE.read().map_err(|_| DENY_WAITING)?;
         (state.policy(), state.secret.clone())
     };
+    initiator_auth(token, ip, target, snapshot, &secret)
+}
+
+fn initiator_auth(
+    token: &str, ip: IpAddr, target: &str,
+    snapshot: Result<Option<Arc<Snapshot>>, &'static str>, secret: &str,
+) -> Result<InitiatorAuth, &'static str> {
     if !token.is_empty() && has_web_ticket_prefix(token) {
-        if !ticket_valid(token, &secret, target) {
+        if !ticket_valid(token, secret, target) {
             return Err(DENY_UNAPPROVED);
         }
         // A valid ticket cannot bypass a fail-closed policy outage.
         snapshot?;
-        return Ok(());
+        return Ok(InitiatorAuth::ConsoleCredential);
     }
-    let Some(snap) = snapshot? else { return Ok(()) };
+    let Some(snap) = snapshot? else { return Ok(InitiatorAuth::PolicyOnly) };
     if !token.is_empty() {
         if let Some(id) = snap.tokens.get(&hex(&sha256::hash(token.as_bytes()).0)) {
             return if snap.may_initiate(id) {
-                Ok(())
+                Ok(InitiatorAuth::ConsoleCredential)
             } else {
                 Err(snap.denial_for(id))
             };
@@ -477,12 +498,12 @@ pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'st
         candidates(ip, target)
     };
     if ids.iter().any(|id| snap.may_initiate(id)) {
-        return Ok(());
+        return Ok(InitiatorAuth::PolicyOnly);
     }
     match ids.first() {
         Some(id) => Err(snap.denial_for(id)),
         None if snap.strict() => Err(DENY_UNAPPROVED),
-        None => Ok(()),
+        None => Ok(InitiatorAuth::PolicyOnly),
     }
 }
 
@@ -1036,6 +1057,34 @@ mod tests {
         let mut state = hmacsha256::State::init(secret.as_bytes());
         state.update(signed.as_bytes());
         hex(&state.finalize().0)
+    }
+
+    #[test]
+    fn open_access_and_unknown_tokens_do_not_prove_a_console_credential() {
+        use InitiatorAuth::{ConsoleCredential, PolicyOnly};
+
+        let ip = "2001:db8::ff31".parse().unwrap();
+        let mut open = Snapshot::parse(br#"{"mode":"open","incoming_only":["kiosk"]}"#).unwrap();
+        for (token, id) in [("allowed", "desk"), ("restricted", "kiosk")] {
+            open.tokens.insert(hex(&sha256::hash(token.as_bytes()).0), id.into());
+        }
+        let snapshot = Ok(Some(Arc::new(open)));
+        let check = |token: &str| initiator_auth(token, ip, "target", snapshot.clone(), "secret");
+        for token in ["", "unknown"] {
+            assert_eq!(check(token), Ok(PolicyOnly));
+            assert_eq!(initiator_auth(token, ip, "target", Ok(None), "secret"), Ok(PolicyOnly));
+        }
+        assert_eq!(check("allowed"), Ok(ConsoleCredential));
+        assert_eq!(check("restricted"), Err(DENY_INCOMING_ONLY));
+        let signed = format!("cdw2.{}.target.share", now_secs() + 60);
+        let ticket = format!("{signed}.{}", sign("secret", &signed));
+        assert_eq!(check(&ticket), Ok(ConsoleCredential));
+        assert_eq!(
+            initiator_auth(&ticket, ip, "other", snapshot.clone(), "secret"), Err(DENY_UNAPPROVED)
+        );
+        assert_eq!(
+            initiator_auth(&ticket, ip, "target", Err(DENY_WAITING), "secret"), Err(DENY_WAITING)
+        );
     }
 
     #[test]

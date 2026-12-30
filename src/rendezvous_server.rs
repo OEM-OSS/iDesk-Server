@@ -542,27 +542,41 @@ impl ConnectionKey<'_> {
         self.verified = !self.expected.is_empty() && self.expected == supplied;
     }
 
-    fn permits_relay(
+    fn admit_relay(
         &mut self,
         request: &RequestRelay,
-        configured: &[String],
+        admission: Result<policy::InitiatorAuth, &'static str>,
+        configured: Option<&[String]>,
         offered: Option<&str>,
-    ) -> bool {
-        if !request.licence_key.is_empty() {
+    ) -> Result<(), &'static str> {
+        if !self.expected.is_empty() && !request.licence_key.is_empty() {
             self.check(&request.licence_key);
             if !self.verified {
-                return false;
+                return Err(NO_RELAY);
             }
-        } else if !self.verified && offered.is_none() {
-            return false;
+        }
+        let auth = admission?;
+        if self.expected.is_empty() || auth == policy::InitiatorAuth::ConsoleCredential {
+            return Ok(());
+        }
+        if !self.verified && offered.is_none() {
+            return Err(NO_RELAY);
         }
 
+        // Managed pools validate the current route and any retry selection
+        // in check_relay_request. Legacy pools require a known endpoint here.
+        let Some(configured) = configured else { return Ok(()) };
         let address = &request.relay_server;
-        address.is_empty()
+        if address.is_empty()
             || configured.iter().any(|entry| same_endpoint(entry, address))
             || offered.is_some_and(|relay| {
                 (configured.is_empty() && relay.is_empty()) || same_endpoint(relay, address)
             })
+        {
+            Ok(())
+        } else {
+            Err(NO_RELAY)
+        }
     }
 }
 
@@ -652,7 +666,6 @@ async fn record_punch_req(from_ip: String, to_ip: String, to_id: String) {
 #[derive(Clone)]
 struct Inner {
     serial: i32,
-    standalone_key: bool,
     version: String,
     software_url: String,
     mask: Option<Ipv4Network>,
@@ -801,7 +814,6 @@ impl RendezvousServer {
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
                 serial,
-                standalone_key: !key.is_empty() && crate::common::console_link().is_none(),
                 version,
                 software_url,
                 sk,
@@ -936,7 +948,7 @@ impl RendezvousServer {
         loop {
             tokio::select! {
                 _ = timer_prune.tick() => {
-                    if self.inner.standalone_key {
+                    if !key.is_empty() {
                         self.relay_grants.lock().unwrap().prune(Instant::now());
                     }
                     let pm = self.pm.clone();
@@ -1379,17 +1391,19 @@ impl RendezvousServer {
                         log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
                         return TcpActivity::Complete;
                     }
-                    if self.inner.standalone_key {
-                        let configured = self.relays().configured.clone();
+                    let access = policy::check_initiator_auth(&rf.token, peer_ip, &rf.id)
+                        .and_then(|auth| policy::check_target(&rf.id).map(|_| auth));
+                    let admission = if key.expected.is_empty() {
+                        access.map(|_| ())
+                    } else {
+                        let configured = (!self.relay_pool.managed())
+                            .then(|| self.relays().configured.clone());
                         let offered = self.relay_grants.lock().unwrap()
                             .offered(peer_ip, &rf.id, Instant::now()).map(str::to_owned);
-                        if !key.permits_relay(&rf, &configured, offered.as_deref()) {
-                            Self::send_to_sink(sink, Self::relay_refusal(NO_RELAY)).await;
-                            return TcpActivity::Complete;
-                        }
-                    }
-                    let admission = policy::check_initiator(&rf.token, peer_ip, &rf.id)
-                        .and_then(|_| policy::check_target(&rf.id));
+                        key.admit_relay(
+                            &rf, access, configured.as_ref().map(|list| list.as_slice()), offered.as_deref(),
+                        )
+                    };
                     let result = match admission {
                         Ok(()) => self.check_relay_request(addr, transport, &mut rf).await,
                         Err(reason) => Err(reason),
@@ -1841,7 +1855,7 @@ impl RendezvousServer {
                 None if relay_forced && peer_is_lan => self.inner.local_ip.clone(),
                 None => self.get_relay_server(addr.ip(), peer_addr.ip()),
             };
-            let grant = (self.inner.standalone_key && !key.is_empty() && ph.licence_key == key)
+            let grant = (!key.is_empty() && ph.licence_key == key)
                 .then(|| RelayGrant {
                     source: peer_ip,
                     target: id.clone(),
@@ -3542,31 +3556,80 @@ mod tests {
     }
 
     #[test]
+    fn open_console_requires_a_key_or_a_forwarded_punch_on_a_new_relay_connection() {
+        let source = "192.0.2.44".parse().unwrap();
+        let now = Instant::now();
+        let mut grants = RelayGrants::default();
+        let admission = Ok(policy::InitiatorAuth::PolicyOnly);
+        let mut request = RequestRelay {
+            id: "123456".into(), relay_server: "edge.example".into(), ..Default::default()
+        };
+        let mut first = ConnectionKey { expected: "expected", verified: false };
+        assert_eq!(first.admit_relay(&request, admission, None, None), Err(NO_RELAY));
+        first.check("expected");
+        assert_eq!(first.admit_relay(&request, admission, None, None), Ok(()));
+        grants.issue(RelayGrant {
+            source, target: request.id.clone(), offered: request.relay_server.clone(),
+        }, now);
+        let mut next = ConnectionKey { expected: "expected", verified: false };
+        let offered = grants.offered(source, &request.id, now);
+        assert_eq!(next.admit_relay(&request, admission, None, offered), Ok(()));
+        assert!(!next.verified);
+        request.licence_key = "wrong".into();
+        assert_eq!(next.admit_relay(&request, admission, None, offered), Err(NO_RELAY));
+        request.licence_key.clear();
+        let expired = grants.offered(source, &request.id, now + RELAY_GRANT_TTL);
+        assert_eq!(next.admit_relay(&request, admission, None, expired), Err(NO_RELAY));
+    }
+
+    #[test]
+    fn relay_credentials_neither_override_a_wrong_key_nor_authenticate_the_next_request() {
+        let mut key = ConnectionKey { expected: "expected", verified: false };
+        let mut request = RequestRelay { token: "credential".into(), ..Default::default() };
+        let valid = Ok(policy::InitiatorAuth::ConsoleCredential);
+        assert_eq!(key.admit_relay(&request, valid, None, None), Ok(()));
+        assert!(!key.verified);
+        let unknown = Ok(policy::InitiatorAuth::PolicyOnly);
+        assert_eq!(key.admit_relay(&request, unknown, None, None), Err(NO_RELAY));
+        key.check("expected");
+        let denied = Err(policy::DENY_INCOMING_ONLY);
+        assert_eq!(
+            key.admit_relay(&request, denied, None, Some("edge.example")), Err(policy::DENY_INCOMING_ONLY)
+        );
+        request.licence_key = "wrong".into();
+        assert_eq!(key.admit_relay(&request, valid, None, Some("edge.example")), Err(NO_RELAY));
+        assert_eq!(key.admit_relay(&request, denied, None, None), Err(NO_RELAY));
+        assert!(!key.verified);
+    }
+
+    #[test]
     fn standalone_relay_requires_the_connection_key_and_a_configured_destination() {
+        let admission = Ok(policy::InitiatorAuth::PolicyOnly);
         let configured = relay_endpoints("edge.example:21117,[2001:db8::1]:30117");
         let mut key = ConnectionKey { expected: "expected", verified: false };
         let mut request = RequestRelay::default();
-        assert!(!key.permits_relay(&request, &configured, None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Err(NO_RELAY));
         key.check("expected");
-        assert!(key.permits_relay(&request, &[], None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&[]), None), Ok(()));
         request.relay_server = "EDGE.example.".into();
-        assert!(key.permits_relay(&request, &configured, None));
-        assert!(!key.permits_relay(&request, &[], None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Ok(()));
+        assert_eq!(key.admit_relay(&request, admission, Some(&[]), None), Err(NO_RELAY));
         for address in ["edge.example:21118", "other.example", "edge.example:0", "127.0.0.1"] {
             request.relay_server = address.into();
-            assert!(!key.permits_relay(&request, &configured, None));
+            assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Err(NO_RELAY));
         }
         request.relay_server = "[2001:db8::1]:30117".into();
         request.licence_key = "wrong".into();
-        assert!(!key.permits_relay(&request, &configured, None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Err(NO_RELAY));
         request.licence_key.clear();
-        assert!(!key.permits_relay(&request, &configured, None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Err(NO_RELAY));
         request.licence_key = "expected".into();
-        assert!(key.permits_relay(&request, &configured, None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), None), Ok(()));
     }
 
     #[test]
     fn forwarded_punch_grants_only_the_same_source_and_peer_until_expiry() {
+        let admission = Ok(policy::InitiatorAuth::PolicyOnly);
         let now = Instant::now();
         let source: IpAddr = "192.0.2.8".parse().unwrap();
         let mapped = "::ffff:192.0.2.8".parse().unwrap();
@@ -3582,24 +3645,25 @@ mod tests {
             id: "123456".into(), relay_server: "10.1.0.1:21117".into(), ..Default::default()
         };
         let offered = grants.offered(source, &request.id, now + Duration::from_secs(59));
-        assert!(key.permits_relay(&request, &configured, offered));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), offered), Ok(()));
         assert!(!key.verified);
         assert!(grants.offered(source, "123457", now).is_none());
         assert!(grants.offered("192.0.2.9".parse().unwrap(), &request.id, now).is_none());
         request.relay_server = "10.1.0.2".into();
-        assert!(!key.permits_relay(&request, &configured, offered));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), offered), Err(NO_RELAY));
         request.relay_server = "edge.example".into();
         request.licence_key = "wrong".into();
-        assert!(!key.permits_relay(&request, &configured, offered));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), offered), Err(NO_RELAY));
         request.licence_key.clear();
         let expired = grants.offered(mapped, &request.id, now + RELAY_GRANT_TTL);
-        assert!(!key.permits_relay(&request, &configured, expired));
+        assert_eq!(key.admit_relay(&request, admission, Some(&configured), expired), Err(NO_RELAY));
         grants.prune(now + RELAY_GRANT_TTL);
         assert!(grants.entries.is_empty() && grants.issued.is_empty());
     }
 
     #[test]
     fn standalone_grants_replace_old_routes_and_bound_both_indexes() {
+        let admission = Ok(policy::InitiatorAuth::PolicyOnly);
         let now = Instant::now();
         let source = "198.51.100.4".parse().unwrap();
         let mut grants = RelayGrants::default();
@@ -3614,9 +3678,11 @@ mod tests {
         let request = RequestRelay { relay_server: "fallback.example".into(), ..Default::default() };
         let offered = grants.offered(source, "123456", now + RELAY_GRANT_TTL);
         assert_eq!(offered, Some(""));
-        assert!(key.permits_relay(&request, &[], offered));
-        assert!(!key.permits_relay(&request, &["different.example".into()], offered));
-        assert!(!key.permits_relay(&request, &[], None));
+        assert_eq!(key.admit_relay(&request, admission, Some(&[]), offered), Ok(()));
+        assert_eq!(
+            key.admit_relay(&request, admission, Some(&["different.example".into()]), offered), Err(NO_RELAY)
+        );
+        assert_eq!(key.admit_relay(&request, admission, Some(&[]), None), Err(NO_RELAY));
         for id in 0..MAX_RELAY_GRANTS {
             grants.issue(grant(&id.to_string(), ""), later + Duration::from_secs(1));
         }
