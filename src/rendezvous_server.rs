@@ -305,12 +305,20 @@ struct PendingReply {
     created: Instant,
 }
 
+const MAX_ISSUED_RELAYS: usize = 16;
+
 struct Controller {
     connection: Connection,
     pending: VecDeque<PendingReply>,
+    // Outlive consumed and expired punches, but never cross connections.
+    issued_relays: VecDeque<String>,
 }
 
 impl Controller {
+    fn new(connection: Connection) -> Self {
+        Self { connection, pending: VecDeque::new(), issued_relays: VecDeque::new() }
+    }
+
     fn prune(&mut self) {
         while self.pending.front().is_some_and(|row| row.created.elapsed() >= punch::ROUTE_TTL) {
             self.pending.pop_front();
@@ -322,6 +330,16 @@ impl Controller {
         self.prune();
         if self.pending.len() >= usize::from(MAX_PENDING_REPLIES) {
             return false;
+        }
+        if let RelayAttempt::Selected { address, .. } = &attempt {
+            if !address.is_empty() {
+                // Refresh repeat selections, including equivalent spellings.
+                self.issued_relays.retain(|old| !same_endpoint(old, address));
+                if self.issued_relays.len() == MAX_ISSUED_RELAYS {
+                    self.issued_relays.pop_front();
+                }
+                self.issued_relays.push_back(address.clone());
+            }
         }
         self.pending.push_back(PendingReply {
             target_id: id.to_owned(),
@@ -365,9 +383,17 @@ impl Controller {
                         3
                     } else {
                         match ack {
-                            // A nonempty address can belong to a removed node.
-                            // Never spend a healthy selection on that late reply.
                             None if address.is_empty() || selected_uid.is_none() => 1,
+                            // An active alternative or a previously issued relay can
+                            // be a late reply even after removal from the pool.
+                            None if pool.uid(*route, address).is_some()
+                                || self.issued_relays.iter().any(|old| same_endpoint(old, address)) =>
+                            {
+                                continue;
+                            }
+                            // Older devices echo their own manual relay. Accept
+                            // the direct route only; direct_fallback strips it.
+                            None => 1,
                             Some(false) if !pool.managed() => 1,
                             _ => continue,
                         }
@@ -2686,10 +2712,7 @@ impl RendezvousServer {
                 bail!("duplicate signalling endpoint {}", token);
             }
             let (connection, rx, stop) = Connection::new(token, ws);
-            connections.insert(token, Controller {
-                connection: connection.clone(),
-                pending: VecDeque::new(),
-            });
+            connections.insert(token, Controller::new(connection.clone()));
             (connection, rx, stop)
         };
         if ws {
@@ -3636,13 +3659,17 @@ mod tests {
     fn pending_replies_are_bounded_and_cannot_be_claimed_by_another_sender() {
         let pool = RelayPool::default();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         let other = "192.0.2.21".parse().unwrap();
         for _ in 0..MAX_PENDING_REPLIES {
             assert!(controller.remember("target", ip, RelayAttempt::Punch(RelayRoute::Native)));
         }
         assert!(!controller.remember("extra", ip, RelayAttempt::Punch(RelayRoute::Native)));
+        assert!(!controller.remember("extra", ip, RelayAttempt::Selected {
+            route: RelayRoute::Native, address: "never-sent.example".into(), uuid: None,
+        }));
+        assert!(controller.issued_relays.is_empty());
         for ack in [None, Some(false), Some(true)] {
             assert!(controller.claim(&pool, other, "target", "", ack).is_none());
             assert!(controller.claim(&pool, ip, "different", "", ack).is_none());
@@ -3697,7 +3724,7 @@ mod tests {
         empty.install(&serde_json::from_value(config).unwrap()).unwrap();
         let active = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         for (pool, selected, reply, allow_fallback) in [
             (&empty, "", "", true),
@@ -3705,7 +3732,7 @@ mod tests {
             (&empty, "a.example:21117", "manual.example", true),
             (&active, "a.example:21117", "", true),
             (&active, "a.example:21117", "b.example", false),
-            (&active, "a.example:21117", "manual.example", false),
+            (&active, "a.example:21117", "manual.example", true),
         ] {
             let punch = PunchHoleSent {
                 id: "target".into(), relay_server: reply.into(), ..Default::default()
@@ -3720,8 +3747,7 @@ mod tests {
                 assert!(controller.claim(pool, ip, &id, &address, Some(true)).is_none());
                 assert!(controller.claim(pool, ip, &id, &address, Some(false)).is_none());
                 if !allow_fallback {
-                    // Neither another live node nor an unknown manual address
-                    // can claim this healthy selection.
+                    // Another active node cannot claim this healthy selection.
                     assert!(controller.claim(pool, ip, &id, &address, None).is_none());
                     assert_eq!(controller.pending.len(), 1);
                     assert!(RendezvousServer::direct_fallback(
@@ -3739,11 +3765,100 @@ mod tests {
     }
 
     #[test]
+    fn local_addr_from_an_older_device_keeps_the_lan_route_but_not_its_manual_relay() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller::new(connection);
+        let ip = "192.0.2.20".parse().unwrap();
+        let lan = "192.168.1.12:1515".parse().unwrap();
+        let hints = RelayReport::parse(br#"{"schema":1}"#).unwrap();
+        let reply = LocalAddr {
+            id: "target".into(), version: "1.5.5".into(),
+            local_addr: AddrMangle::encode(lan).into(), relay_server: "manual.example".into(),
+            ..Default::default()
+        };
+        assert!(controller.remember(&reply.id, ip, RelayAttempt::punch(
+            RelayRoute::Native, Some(&hints), Some("b.example:21117"),
+        )));
+        assert!(controller.claim(&pool, ip, "wrong", &reply.relay_server, None).is_none());
+        let (recipient, attempt) = controller.claim(
+            &pool, ip, &reply.id, &reply.relay_server, None,
+        ).unwrap();
+        assert_eq!(recipient.id, controller.connection.id);
+        assert_eq!(AddrMangle::decode(&reply.local_addr), lan);
+        assert!(RendezvousServer::direct_fallback(&pool, &attempt, reply.relay_server).is_empty());
+        assert!(controller.pending.is_empty());
+    }
+
+    #[test]
+    fn legacy_punch_hole_sent_can_return_only_a_direct_route_for_an_unissued_manual_address() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller::new(connection);
+        let ip = "192.0.2.20".parse().unwrap();
+        let hints = RelayReport::parse(br#"{"schema":1}"#).unwrap();
+        for (version, manual) in [("1.5.5", "unknown.example"), ("1.5.7", "b.example:21118")] {
+            let reply = PunchHoleSent {
+                id: "target".into(), version: version.into(), relay_server: manual.into(),
+                ..Default::default()
+            };
+            assert!(controller.remember(&reply.id, ip, RelayAttempt::punch(
+                RelayRoute::Native, Some(&hints), Some("b.example:21117"),
+            )));
+            assert!(pool.uid(RelayRoute::Native, manual).is_none());
+            for ack in [Some(false), Some(true)] {
+                assert!(controller.claim(&pool, ip, &reply.id, manual, ack).is_none());
+                assert_eq!(controller.pending.len(), 1);
+            }
+            let (_, attempt) = controller.claim(&pool, ip, &reply.id, &reply.relay_server, None).unwrap();
+            assert!(matches!(&attempt, RelayAttempt::Selected { address, .. } if address == "b.example:21117"));
+            assert!(RendezvousServer::direct_fallback(&pool, &attempt, reply.relay_server).is_empty());
+            assert!(controller.claim(&pool, ip, &reply.id, manual, None).is_none());
+        }
+    }
+
+    #[test]
+    fn issued_history_is_bounded_refreshes_aliases_and_includes_explicit_retry_selections() {
+        let pool = two_managed_relays();
+        let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
+        let mut controller = Controller::new(connection);
+        let ip = "192.0.2.20".parse().unwrap();
+        let mut issue = |address: String| {
+            assert!(controller.remember("target", ip, RelayAttempt::Selected {
+                route: RelayRoute::Native, address, uuid: Some("retry".into()),
+            }));
+            assert!(controller.claim(&pool, ip, "target", "", Some(true)).is_some());
+            assert!(controller.issued_relays.len() <= MAX_ISSUED_RELAYS);
+        };
+        for n in 0..MAX_ISSUED_RELAYS {
+            issue(format!("relay{n}.example:21117"));
+        }
+        issue("RELAY0.EXAMPLE.".into());
+        issue("last.example:21117".into());
+        assert_eq!(controller.issued_relays.len(), MAX_ISSUED_RELAYS);
+        assert_eq!(controller.issued_relays.iter().filter(|s| same_endpoint(s, "relay0.example")).count(), 1);
+        assert!(!controller.issued_relays.iter().any(|s| same_endpoint(s, "relay1.example")));
+        assert!(controller.issued_relays.iter().any(|s| same_endpoint(s, "relay2.example")));
+        assert!(controller.remember("target", ip, RelayAttempt::Selected {
+            route: RelayRoute::Native, address: "b.example:21117".into(), uuid: None,
+        }));
+        assert!(controller.claim(&pool, ip, "target", "relay0.example", None).is_none());
+        assert!(controller.claim(&pool, ip, "target", "b.example", None).is_some());
+    }
+
+    #[test]
     fn late_active_relay_cannot_claim_another_nodes_pending_punch() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
+        // A is still active even when this connection has only ever issued B.
+        assert!(controller.remember("target", ip, RelayAttempt::Selected {
+            route: RelayRoute::Native, address: "b.example:21117".into(), uuid: None,
+        }));
+        assert!(controller.claim(&pool, ip, "target", "A.EXAMPLE.", None).is_none());
+        assert_eq!(controller.pending.len(), 1);
+        assert!(controller.claim(&pool, ip, "target", "b.example", None).is_some());
         for reply in [None, Some(false)] {
             for address in ["a.example:21117", "b.example:21117"] {
                 assert!(controller.remember("target", ip, RelayAttempt::Selected {
@@ -3759,10 +3874,10 @@ mod tests {
     }
 
     #[test]
-    fn removed_or_unknown_direct_replies_cannot_consume_a_healthy_selection() {
+    fn removed_direct_replies_cannot_consume_a_healthy_selection() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         let route = RelayRoute::Native;
         for address in ["a.example:21117", "b.example:21117"] {
@@ -3774,14 +3889,25 @@ mod tests {
         assert_eq!(RendezvousServer::direct_fallback(&pool, &first, "a.example".into()), "a.example:21117");
 
         remove_first_managed_relay(&pool);
-        for stale in ["A.EXAMPLE.:21117", "a.example", "unknown.example", "b.example:21118"] {
+        for stale in ["A.EXAMPLE.:21117", "a.example", "a.example.", "a.example:21117"] {
             assert!(pool.uid(route, stale).is_none());
+            assert!(controller.claim(&pool, ip, "target", stale, Some(false)).is_none());
             assert!(controller.claim(&pool, ip, "target", stale, None).is_none());
             assert_eq!(controller.pending.len(), 1);
         }
         let (_, second) = controller.claim(&pool, ip, "target", "B.EXAMPLE.", None).unwrap();
         assert_eq!(RendezvousServer::direct_fallback(&pool, &second, "b.example".into()), "b.example:21117");
         assert!(controller.pending.is_empty());
+
+        // A different controller never issued A, so it can accept a direct
+        // reply with that manual address without forwarding the relay itself.
+        let (other, _rx, _stop) = Connection::new("192.0.2.1:1235".parse().unwrap(), false);
+        let mut fresh = Controller::new(other);
+        assert!(fresh.remember("target", ip, RelayAttempt::Selected {
+            route, address: "b.example:21117".into(), uuid: None,
+        }));
+        let (_, attempt) = fresh.claim(&pool, ip, "target", "a.example", None).unwrap();
+        assert!(RendezvousServer::direct_fallback(&pool, &attempt, "a.example".into()).is_empty());
     }
 
     fn remove_first_managed_relay(pool: &RelayPool) {
@@ -3799,7 +3925,7 @@ mod tests {
     fn removed_direct_reply_prefers_its_own_pending_selection_over_a_punch_or_healthy_node() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["b.example:21117", "a.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
@@ -3821,7 +3947,7 @@ mod tests {
     fn a_direct_reply_prefers_its_own_selection_to_an_earlier_fallback() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["a.example:21117", "b.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
@@ -3841,7 +3967,7 @@ mod tests {
     fn a_removed_selection_refuses_only_its_own_relay_offer_without_waiting() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["b.example:21117", "a.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
@@ -3866,7 +3992,7 @@ mod tests {
     fn late_duplicate_relay_response_does_not_claim_the_next_selection() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         let selected = |host: &str| RelayAttempt::Selected {
             route: RelayRoute::Native, address: host.into(), uuid: None,
@@ -3888,7 +4014,7 @@ mod tests {
     fn retransmitted_punches_keep_both_normalized_allocations() {
         let pool = two_managed_relays();
         let (connection, _rx, _stop) = Connection::new("192.0.2.1:1234".parse().unwrap(), false);
-        let mut controller = Controller { connection, pending: VecDeque::new() };
+        let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["a.example:21117", "b.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
