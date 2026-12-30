@@ -97,6 +97,7 @@ impl Snapshot {
         })
     }
 
+    #[cfg(test)]
     pub fn load(settings: &Settings, instance: &str) -> ResultType<Option<Self>> {
         let saved = Self::read_candidate(settings, instance)?;
         if saved.as_ref().is_some_and(|disk| !disk.is_bound(settings, instance)) {
@@ -277,9 +278,10 @@ mod tests {
             assert!(!control.accepting_new_pairs());
             assert!(node.state().saved.as_ref().unwrap().revoked);
             assert_eq!(node.state().denied_generation, 1);
-            assert!(!node.superseded());
+            assert!(node.superseded());
+            assert!(node.state().ownership_conflict);
             assert_eq!(fs::read(&path).unwrap(), before);
-            assert!(node.lock_owned_snapshot(&saved.key_fingerprint, u64::MAX).is_none());
+            assert!(node.lock_owned_snapshot(&mut node.state()).is_none());
             assert_eq!(fs::read(&path).unwrap(), before);
             assert!(!Snapshot::load(&replacement, &uid).unwrap().unwrap().revoked);
         }
@@ -293,7 +295,6 @@ mod tests {
             let control = Arc::new(RelayControl::new(true));
             let node = Node::prepare(settings, None, 21117, "", control.clone()).unwrap();
             control.apply(&saved.config);
-            let version = saved.config.config_version;
             let mut next = saved.config;
             if change_key {
                 next.public_key = base64::encode([8; 32]);
@@ -303,8 +304,10 @@ mod tests {
             Snapshot::new(&node.settings, &instance, next).unwrap().save(&node.settings.dir).unwrap();
             let path = node.settings.dir.join(SNAPSHOT);
             let before = fs::read(&path).unwrap();
-            assert!(node.lock_owned_snapshot(&saved.key_fingerprint, version).is_none());
             node.deny();
+            assert!(node.superseded());
+            assert!(node.state().ownership_conflict);
+            assert!(node.lock_owned_snapshot(&mut node.state()).is_none());
             assert!(!control.accepting_new_pairs());
             assert!(node.state().saved.as_ref().unwrap().revoked);
             assert_eq!(fs::read(path).unwrap(), before);
@@ -323,8 +326,10 @@ mod tests {
         node.deny();
         assert!(!control.accepting_new_pairs());
         assert!(!Snapshot::load(&node.settings, &instance).unwrap().unwrap().revoked);
+        assert!(!node.superseded());
         drop(writer);
         node.deny();
+        assert!(!node.superseded());
         assert!(Snapshot::load(&node.settings, &instance).unwrap().unwrap().revoked);
     }
 }

@@ -1336,10 +1336,12 @@ pub(crate) mod tests {
     async fn supersession_releases_all_listeners_and_waiters_before_the_last_pair_drains() {
         let control = Arc::new(RelayControl::new(true));
         control.accept_new_pairs.store(true, Ordering::SeqCst);
-        assert_listener_drain(control.clone(), || control.supersede()).await;
+        assert_listener_drain(control.clone(), async { control.supersede() }).await;
     }
 
-    pub(crate) async fn assert_listener_drain(control: Arc<RelayControl>, trigger: impl FnOnce()) {
+    pub(crate) async fn assert_listener_drain(
+        control: Arc<RelayControl>, trigger: impl std::future::Future<Output = ()>,
+    ) {
         use hbb_common::futures_util::poll;
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1363,7 +1365,7 @@ pub(crate) mod tests {
         };
         tokio::pin!(shutdown);
         assert!(poll!(&mut shutdown).is_pending());
-        trigger();
+        trigger.await;
         assert!(poll!(&mut shutdown).is_pending());
         assert!(!control.accepting_new_pairs());
         assert_eq!(counters.waiting_pairs(), 0);

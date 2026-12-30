@@ -159,12 +159,11 @@ impl Node {
         current.reporting = false;
         self.register_again.notify_one();
         log::warn!("Relay node: access denied, new pairs paused");
-        let Some(saved) = current.saved.as_mut() else { return };
-        saved.revoked = true;
-        let Some((writer, mut disk)) = self.lock_owned_snapshot(
-            &saved.key_fingerprint, saved.config.config_version,
-        ) else { return };
-        if disk.revoked || current.observed.as_ref() != Some(&disk) {
+        if let Some(saved) = current.saved.as_mut() {
+            saved.revoked = true;
+        }
+        let Some((writer, mut disk)) = self.lock_owned_snapshot(current) else { return };
+        if disk.revoked {
             return;
         }
         disk.revoked = true;
@@ -175,24 +174,25 @@ impl Node {
         }
     }
 
-    // An ordinary denial can arrive after the volume was reused by a new
-    // token or instance. Never trust the old in-memory copy for disk writes.
+    // Authentication may fail before the console can report a superseded boot.
+    // A busy volume is retryable. A changed observation under lock is terminal,
+    // even when we started without a usable snapshot.
     fn lock_owned_snapshot(
-        &self, expected_fingerprint: &str, expected_version: u64,
+        &self, current: &mut Current,
     ) -> Option<(snapshot::Writer<'_>, Snapshot)> {
         let Ok(writer) = snapshot::Writer::acquire(&self.settings.dir) else {
             log::error!("Relay node: cannot lock snapshot, check storage before restart");
             return None;
         };
-        match Snapshot::load(&self.settings, &self.instance) {
-            Ok(Some(disk)) if disk.key_fingerprint == expected_fingerprint
-                && disk.config.config_version <= expected_version => Some((writer, disk)),
-            Ok(None) => None,
-            _ => {
-                log::warn!("Relay node: cannot verify ownership, leaving snapshot untouched");
-                None
-            }
+        let disk = self.verify_observation(current, &writer).ok()??;
+        let saved = current.saved.as_ref()?;
+        if !disk.is_bound(&self.settings, &self.instance)
+            || disk.key_fingerprint != saved.key_fingerprint
+            || disk.config.config_version > saved.config.config_version
+        {
+            return None;
         }
+        Some((writer, disk))
     }
 
     /// Run before binding any socket. The first applied-version acknowledgement

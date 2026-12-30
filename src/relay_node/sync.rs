@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 pub(crate) const MAX_BACKOFF: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
-enum Failure {
+pub(super) enum Failure {
     Unavailable,
     Denied,
     OwnershipConflict,
@@ -233,7 +233,11 @@ impl Sync {
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.node.deny();
-                Err(Failure::Denied)
+                if self.node.state().ownership_conflict {
+                    Err(Failure::OwnershipConflict)
+                } else {
+                    Err(Failure::Denied)
+                }
             }
             StatusCode::CONFLICT => {
                 // Keep existing streams alive. A cached identity must not
@@ -319,7 +323,7 @@ impl Node {
         Failure::OwnershipConflict
     }
 
-    fn verify_observation(
+    pub(super) fn verify_observation(
         &self, state: &mut Current, _writer: &Writer<'_>,
     ) -> Result<Option<Snapshot>, Failure> {
         match Snapshot::read_candidate(&self.settings, &self.instance) {
@@ -540,7 +544,7 @@ mod tests {
         replacement.install_registration(cfg.clone(), 0).unwrap();
         let path = node.settings.dir.join("node_snapshot.json");
         let before = std::fs::read(&path).unwrap();
-        crate::relay_server::tests::assert_listener_drain(node.control.clone(), || {
+        crate::relay_server::tests::assert_listener_drain(node.control.clone(), async {
             assert!(matches!(node.install(cfg, 0), Err(Failure::OwnershipConflict)));
         }).await;
         assert!(node.superseded());
@@ -550,7 +554,9 @@ mod tests {
         assert!(replacement.control.accepting_new_pairs());
     }
 
-    async fn poll_304(sync: &mut Sync, listener: &tokio::net::TcpListener) -> Result<bool, Failure> {
+    async fn poll_get(
+        sync: &mut Sync, listener: &tokio::net::TcpListener, status: &str,
+    ) -> Result<bool, Failure> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let serve = async {
             let (socket, _) = listener.accept().await.unwrap();
@@ -561,12 +567,84 @@ mod tests {
             }
             assert!(headers.starts_with("GET /api/relay-node/config "));
             assert!(headers.to_ascii_lowercase().contains("if-none-match: \"node-3\""));
-            socket.get_mut().write_all(
-                b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nX-IDesk-Heartbeat: 1\r\n\r\n",
-            ).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nX-IDesk-Heartbeat: 1\r\n\r\n"
+            );
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
         };
         let exchange = async { tokio::join!(sync.poll(), serve).0 };
         tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_denial_after_token_rotation_drains_without_reregistering() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let mut old = managed_node(&temp);
+            Arc::get_mut(&mut old).unwrap().settings.url =
+                format!("http://{}", listener.local_addr().unwrap());
+            let mut cfg = initial_config(&old);
+            old.install_registration(cfg.clone(), 0).unwrap();
+            let mut sync = Sync::new(old.clone()).unwrap();
+            sync.confirm(false, 0, true).unwrap();
+            let settings = Settings {
+                uid: old.settings.uid.clone(), url: old.settings.url.clone(),
+                dir: old.settings.dir.clone(), token: "b".repeat(48),
+            };
+            let new = Node::prepare(settings, None, 21117, "", Arc::new(RelayControl::new(true))).unwrap();
+            cfg.config_version += 1;
+            new.install_registration(cfg, 0).unwrap();
+            let path = old.settings.dir.join("node_snapshot.json");
+            let before = std::fs::read(&path).unwrap();
+
+            crate::relay_server::tests::assert_listener_drain(old.control.clone(), async {
+                // Web rejects the old bearer before the config handler can reply.
+                let err = poll_get(&mut sync, &listener, status).await.unwrap_err();
+                assert!(matches!(err, Failure::OwnershipConflict));
+                assert!(old.state().ownership_conflict);
+                assert!(old.superseded());
+                let backoff = sync.backoff;
+                tokio::time::timeout(Duration::from_secs(1), sync.retry(err)).await.unwrap();
+                assert_eq!(sync.backoff, backoff);
+            }).await;
+            assert!(old.heartbeat_context().is_none());
+            assert!(old.report_generation().is_none());
+            sync.registered = false;
+            assert!(sync.request().is_none());
+            tokio::time::timeout(Duration::from_secs(1), sync.register_until_ready()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert!(new.control.accepting_new_pairs());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_denial_on_owned_volume_pauses_and_allows_registration_after_backoff() {
+        use hbb_common::futures_util::poll;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut node = managed_node(&temp);
+        Arc::get_mut(&mut node).unwrap().settings.url =
+            format!("http://{}", listener.local_addr().unwrap());
+        node.install_registration(initial_config(&node), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let err = poll_get(&mut sync, &listener, "401 Unauthorized").await.unwrap_err();
+        assert!(matches!(err, Failure::Denied));
+        assert!(!node.superseded());
+        assert!(!node.control.accepting_new_pairs());
+        assert!(Snapshot::load(&node.settings, &node.instance).unwrap().unwrap().revoked);
+        let backoff = sync.backoff;
+        {
+            let mut retry = Box::pin(sync.retry(err));
+            assert!(poll!(&mut retry).is_pending());
+        }
+        assert_eq!(sync.backoff, backoff * 2);
+        let request = sync.request().unwrap().0.build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().path(), "/api/relay-node/register");
     }
 
     #[tokio::test]
@@ -582,10 +660,10 @@ mod tests {
             let mut sync = Sync::new(node.clone()).unwrap();
             sync.confirm(false, 0, true).unwrap();
             let writer = Writer::acquire(&node.settings.dir).unwrap();
-            assert!(matches!(poll_304(&mut sync, &listener).await, Err(Failure::Storage)));
+            assert!(matches!(poll_get(&mut sync, &listener, "304 Not Modified").await, Err(Failure::Storage)));
             assert!(!node.superseded());
             drop(writer);
-            assert!(poll_304(&mut sync, &listener).await.unwrap());
+            assert!(poll_get(&mut sync, &listener, "304 Not Modified").await.unwrap());
             assert!(node.control.accepting_new_pairs());
             let path = node.settings.dir.join("node_snapshot.json");
             match change {
@@ -603,7 +681,7 @@ mod tests {
                 }
             }
             let before = std::fs::read(&path).ok();
-            assert!(matches!(poll_304(&mut sync, &listener).await,
+            assert!(matches!(poll_get(&mut sync, &listener, "304 Not Modified").await,
                 Err(Failure::OwnershipConflict)), "{change}");
             assert!(node.superseded());
             assert!(!node.control.accepting_new_pairs());
