@@ -1130,7 +1130,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<ReadBudget> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1334,14 +1334,19 @@ mod tests {
 
     #[tokio::test]
     async fn supersession_releases_all_listeners_and_waiters_before_the_last_pair_drains() {
+        let control = Arc::new(RelayControl::new(true));
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        assert_listener_drain(control.clone(), || control.supersede()).await;
+    }
+
+    pub(crate) async fn assert_listener_drain(control: Arc<RelayControl>, trigger: impl FnOnce()) {
         use hbb_common::futures_util::poll;
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let console = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addresses = [&tcp, &ws, &console].map(|socket| socket.local_addr().unwrap());
-        let control = Arc::new(RelayControl::new(true));
-        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        assert!(control.accepting_new_pairs());
         let counters = Counters::new();
         let mut peers = Mutex::new(Waiters::new(&counters));
         assert!(peers.get_mut().insert("partial".into(), waiting(Instant::now(), "192.0.2.1:1")));
@@ -1358,7 +1363,7 @@ mod tests {
         };
         tokio::pin!(shutdown);
         assert!(poll!(&mut shutdown).is_pending());
-        control.supersede();
+        trigger();
         assert!(poll!(&mut shutdown).is_pending());
         assert!(!control.accepting_new_pairs());
         assert_eq!(counters.waiting_pairs(), 0);

@@ -88,12 +88,7 @@ impl Node {
         if status == StatusCode::CONFLICT
             && headers.get("X-IDesk-Boot-Superseded").is_some_and(|value| value == "1")
         {
-            state.superseded = true;
-            state.binding.pause();
-            state.reporting = false;
-            self.control.supersede();
-            self.register_again.notify_one();
-            log::warn!("Relay node: boot superseded, closing listeners and draining existing pairs before final reporting");
+            self.supersede_locked(&mut state);
             return INTERVAL;
         }
         if state.binding.lease() != Some(lease) {

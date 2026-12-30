@@ -3,7 +3,7 @@ use super::{
     config::Config,
     heartbeat,
     snapshot::{Snapshot, Writer, MAX_BODY},
-    Node,
+    Current, Node,
 };
 use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
 use reqwest::{header, Client, RequestBuilder, Response, StatusCode};
@@ -77,7 +77,16 @@ impl Sync {
     pub(super) async fn run(mut self) {
         // Only reached after both listeners are bound. A snapshot alone
         // leaves the sender asleep until this process successfully registers.
-        tokio::spawn(heartbeat::run(self.node.clone(), self.client.clone()));
+        let node = self.node.clone();
+        tokio::select! {
+            biased;
+            _ = node.wait_for_supersession() => {}
+            _ = heartbeat::run(node.clone(), self.client.clone()) => {}
+            _ = self.poll_until_superseded() => {}
+        }
+    }
+
+    async fn poll_until_superseded(&mut self) {
         while !self.node.superseded() {
             match self.poll().await {
                 Ok(confirmed) => {
@@ -126,11 +135,7 @@ impl Sync {
             Failure::Throttled(seconds) => self.backoff.max(seconds),
             _ => self.backoff,
         };
-        if matches!(error, Failure::OwnershipConflict) {
-            // Do not clear registered. Even a fresh POST could steal the new
-            // process's boot binding before our last heartbeat returns 409.
-            self.node.pause_for_ownership_conflict(&mut self.node.state());
-        } else if matches!(error, Failure::Denied | Failure::Identity) {
+        if matches!(error, Failure::Denied | Failure::Identity) {
             self.registered = false;
             self.node.state().binding.pause();
         }
@@ -216,7 +221,16 @@ impl Sync {
                 }
                 self.confirm(was_registered, generation, supported)
             }
-            StatusCode::NOT_MODIFIED if was_registered => self.confirm(true, generation, supported),
+            StatusCode::NOT_MODIFIED if was_registered => {
+                // A Web ETag says nothing about who owns the local volume.
+                // Keep both locks through the binding decision, in install order.
+                let node = self.node.clone();
+                let mut state = node.state();
+                Self::check_generation(&state, generation)?;
+                let writer = Writer::acquire(&node.settings.dir).map_err(|_| Failure::Storage)?;
+                node.verify_observation(&mut state, &writer)?;
+                Ok(self.confirm_locked(&mut state, true, supported))
+            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.node.deny();
                 Err(Failure::Denied)
@@ -244,14 +258,24 @@ impl Sync {
         }
     }
 
-    fn confirm(&mut self, was_get: bool, generation: u64, supported: bool) -> Result<bool, Failure> {
-        let mut state = self.node.state();
-        if state.superseded || state.denied_generation != generation {
-            return Err(Failure::Denied);
-        }
+    fn check_generation(state: &Current, generation: u64) -> Result<(), Failure> {
         if state.ownership_conflict {
             return Err(Failure::OwnershipConflict);
         }
+        if state.superseded || state.denied_generation != generation {
+            return Err(Failure::Denied);
+        }
+        Ok(())
+    }
+
+    fn confirm(&mut self, was_get: bool, generation: u64, supported: bool) -> Result<bool, Failure> {
+        let node = self.node.clone();
+        let mut state = node.state();
+        Self::check_generation(&state, generation)?;
+        Ok(self.confirm_locked(&mut state, was_get, supported))
+    }
+
+    fn confirm_locked(&mut self, state: &mut Current, was_get: bool, supported: bool) -> bool {
         if !was_get {
             state.registration = state.registration.wrapping_add(1);
             state.reporting = true;
@@ -272,7 +296,7 @@ impl Sync {
         if was_get || supported {
             self.advertised = supported;
         }
-        Ok(was_get && self.registered)
+        was_get && self.registered
     }
 }
 
@@ -288,6 +312,22 @@ async fn read_config(mut response: Response) -> Result<Config, Failure> {
 }
 
 impl Node {
+    fn ownership_conflict(&self, state: &mut Current) -> Failure {
+        state.ownership_conflict = true;
+        log::warn!("Relay node: snapshot ownership conflict");
+        self.supersede_locked(state);
+        Failure::OwnershipConflict
+    }
+
+    fn verify_observation(
+        &self, state: &mut Current, _writer: &Writer<'_>,
+    ) -> Result<Option<Snapshot>, Failure> {
+        match Snapshot::read_candidate(&self.settings, &self.instance) {
+            Ok(disk) if disk == state.observed => Ok(disk),
+            _ => Err(self.ownership_conflict(state)),
+        }
+    }
+
     fn install(&self, config: Config, generation: u64) -> Result<(), Failure> {
         self.install_config(config, generation, false)
     }
@@ -302,12 +342,7 @@ impl Node {
         let next = Snapshot::new(&self.settings, &self.instance, config)
             .map_err(|_| Failure::Invalid)?;
         let mut state = self.state();
-        if state.superseded || generation != state.denied_generation {
-            return Err(Failure::Denied);
-        }
-        if state.ownership_conflict {
-            return Err(Failure::OwnershipConflict);
-        }
+        Sync::check_generation(&state, generation)?;
         // Check the volume before classifying a new key as a remote identity
         // error. Both the response and the disk may belong to a newer boot.
         let writer = Writer::acquire(&self.settings.dir).map_err(|_| {
@@ -316,13 +351,7 @@ impl Node {
             }
             Failure::Storage
         })?;
-        let disk = match Snapshot::read_candidate(&self.settings, &self.instance) {
-            Ok(disk) if disk == state.observed => disk,
-            _ => {
-                self.pause_for_ownership_conflict(&mut state);
-                return Err(Failure::OwnershipConflict);
-            }
-        };
+        let disk = self.verify_observation(&mut state, &writer)?;
         // An unchanged previous token's snapshot is a comparison baseline
         // only. A GET cannot authorize its adoption.
         if disk.as_ref().is_some_and(|s| !s.is_bound(&self.settings, &self.instance))
@@ -366,8 +395,7 @@ impl Node {
                 || (saved.config.config_version == next.config.config_version && saved.config != next.config)
                 || (saved.revoked && !registration)
         }) {
-            self.pause_for_ownership_conflict(&mut state);
-            return Err(Failure::OwnershipConflict);
+            return Err(self.ownership_conflict(&mut state));
         }
         if state.saved.as_ref().is_some_and(|current| !current.revoked && current.config == next.config) {
             return Ok(());
@@ -484,11 +512,107 @@ mod tests {
         cfg.config_version += 1;
         assert!(matches!(first.install_registration(cfg, 0), Err(Failure::OwnershipConflict)));
         assert!(first.state().saved.is_none());
+        assert!(first.superseded());
+        {
+            use hbb_common::futures_util::poll;
+            let mut init = Box::pin(first.initialize());
+            assert!(poll!(&mut init).is_pending());
+        }
+        assert!(!first.control.accepting_new_pairs());
         let mut sync = Sync::new(first).unwrap();
         assert!(!sync.registered);
         assert!(sync.request().is_none());
         assert!(matches!(sync.poll().await, Err(Failure::OwnershipConflict)));
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn disk_conflict_releases_all_listeners_without_a_heartbeat_or_409() {
+        let temp = tempfile::tempdir().unwrap();
+        let node = managed_node(&temp);
+        let mut cfg = initial_config(&node);
+        node.install_registration(cfg.clone(), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, false).unwrap();
+        assert!(node.heartbeat_context().is_none());
+        cfg.config_version += 1;
+        let replacement = managed_node(&temp);
+        replacement.install_registration(cfg.clone(), 0).unwrap();
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        crate::relay_server::tests::assert_listener_drain(node.control.clone(), || {
+            assert!(matches!(node.install(cfg, 0), Err(Failure::OwnershipConflict)));
+        }).await;
+        assert!(node.superseded());
+        assert!(sync.request().is_none());
+        assert!(node.report_generation().is_none());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(replacement.control.accepting_new_pairs());
+    }
+
+    async fn poll_304(sync: &mut Sync, listener: &tokio::net::TcpListener) -> Result<bool, Failure> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(socket.read_line(&mut headers).await.unwrap() > 0);
+            }
+            assert!(headers.starts_with("GET /api/relay-node/config "));
+            assert!(headers.to_ascii_lowercase().contains("if-none-match: \"node-3\""));
+            socket.get_mut().write_all(
+                b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nX-IDesk-Heartbeat: 1\r\n\r\n",
+            ).await.unwrap();
+        };
+        let exchange = async { tokio::join!(sync.poll(), serve).0 };
+        tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn not_modified_requires_the_exact_observed_snapshot_under_lock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for change in ["newer", "content", "revoked", "missing", "invalid"] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut node = managed_node(&temp);
+            Arc::get_mut(&mut node).unwrap().settings.url =
+                format!("http://{}", listener.local_addr().unwrap());
+            let mut cfg = initial_config(&node);
+            node.install_registration(cfg.clone(), 0).unwrap();
+            let mut sync = Sync::new(node.clone()).unwrap();
+            sync.confirm(false, 0, true).unwrap();
+            let writer = Writer::acquire(&node.settings.dir).unwrap();
+            assert!(matches!(poll_304(&mut sync, &listener).await, Err(Failure::Storage)));
+            assert!(!node.superseded());
+            drop(writer);
+            assert!(poll_304(&mut sync, &listener).await.unwrap());
+            assert!(node.control.accepting_new_pairs());
+            let path = node.settings.dir.join("node_snapshot.json");
+            match change {
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "invalid" => std::fs::write(&path, b"broken").unwrap(),
+                _ => {
+                    if change == "content" {
+                        cfg.enabled = false;
+                    } else if change == "newer" {
+                        cfg.config_version += 1;
+                    }
+                    let mut disk = Snapshot::new(&node.settings, &node.instance, cfg).unwrap();
+                    disk.revoked = change == "revoked";
+                    disk.save(&node.settings.dir).unwrap();
+                }
+            }
+            let before = std::fs::read(&path).ok();
+            assert!(matches!(poll_304(&mut sync, &listener).await,
+                Err(Failure::OwnershipConflict)), "{change}");
+            assert!(node.superseded());
+            assert!(!node.control.accepting_new_pairs());
+            assert!(node.heartbeat_context().is_none());
+            assert!(node.report_generation().is_none());
+            assert!(sync.request().is_none());
+            node.deny();
+            assert_eq!(std::fs::read(&path).ok(), before, "{change}");
+        }
     }
 
     #[tokio::test]
@@ -523,21 +647,21 @@ mod tests {
         assert_eq!(old.report_generation(), None);
         old.report_denied(registration);
         let backoff = sync.backoff;
-        // A stale rebind notification must not bypass the retry delay.
+        // Permanent loss preempts backoff, even with a stale rebind permit.
         old.register_again.notify_one();
         {
             use hbb_common::futures_util::poll;
             let mut retry = Box::pin(sync.retry(err));
-            assert!(poll!(&mut retry).is_pending());
+            assert!(poll!(&mut retry).is_ready());
         }
-        assert_eq!(sync.backoff, backoff * 2);
+        assert_eq!(sync.backoff, backoff);
         assert!(sync.registered);
         assert!(sync.request().is_none());
         assert!(matches!(sync.poll().await, Err(Failure::OwnershipConflict)));
         assert!(matches!(sync.confirm(true, generation, true), Err(Failure::OwnershipConflict)));
         assert!(matches!(sync.confirm(false, generation, true), Err(Failure::OwnershipConflict)));
         assert!(!old.state().saved.as_ref().unwrap().revoked);
-        assert!(!old.superseded());
+        assert!(old.superseded());
 
         let mut headers = header::HeaderMap::new();
         headers.insert("x-idesk-boot-superseded", header::HeaderValue::from_static("1"));

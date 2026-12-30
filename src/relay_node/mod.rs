@@ -137,11 +137,16 @@ impl Node {
         }
     }
 
-    fn pause_for_ownership_conflict(&self, current: &mut Current) {
-        current.ownership_conflict = true;
+    fn supersede_locked(&self, current: &mut Current) {
+        if current.superseded {
+            return;
+        }
+        current.superseded = true;
         current.binding.pause();
         current.reporting = false;
-        self.control.pause();
+        self.control.supersede();
+        self.register_again.notify_one();
+        log::warn!("Relay node: boot superseded, closing listeners and draining existing pairs before final reporting");
     }
 
     fn deny_locked(&self, current: &mut Current) {
@@ -196,10 +201,7 @@ impl Node {
         let mut sync = sync::Sync::new(self.clone())?;
         {
             let state = self.state();
-            if state.superseded {
-                hbb_common::bail!("Relay node boot superseded");
-            }
-            if let Some(saved) = state.saved.as_ref().filter(|s| !s.revoked) {
+            if let Some(saved) = state.saved.as_ref().filter(|s| !state.superseded && !s.revoked) {
                 self.control.apply(&saved.config);
                 log::info!("Relay node: restored configuration version {}", saved.config.config_version);
                 return Ok(sync);
@@ -207,6 +209,11 @@ impl Node {
         }
         log::info!("Relay node: waiting for an authenticated configuration before listening");
         sync.register_until_ready().await;
+        if self.superseded() {
+            // A first registration can lose the volume before we bind. Stay
+            // in the outer signal select instead of letting a supervisor restart us.
+            return std::future::pending().await;
+        }
         Ok(sync)
     }
 
@@ -224,13 +231,7 @@ impl Node {
             self.instance.clone(),
             self.clone(),
         );
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = self.wait_for_supersession() => {}
-                _ = sync.run() => {}
-            }
-        });
+        tokio::spawn(sync.run());
         worker
     }
 }
