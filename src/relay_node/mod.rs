@@ -11,7 +11,7 @@ pub(crate) use sync::MAX_BACKOFF;
 use crate::relay_server::RelayControl;
 use config::{fingerprint, Listen, Settings};
 use hbb_common::{log, tokio, ResultType};
-use snapshot::Snapshot;
+use snapshot::{Observed, Snapshot};
 use std::{
     net::IpAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -22,7 +22,7 @@ struct Current {
     saved: Option<Snapshot>,
     // Exact last observation at startup or after our own successful writes.
     // Local pause/revocation alone does not establish ownership on disk.
-    observed: Option<Snapshot>,
+    observed: Observed,
     // A report can revoke the token while a configuration GET is in flight.
     // A reply from before that rejection may never reopen the gate.
     denied_generation: u64,
@@ -64,12 +64,9 @@ impl Node {
             host: bind,
             port,
         };
-        let observed = Snapshot::read_candidate(&settings, &instance).unwrap_or_else(|_| {
-            log::warn!("Relay node: cannot verify snapshot, waiting for online registration");
-            None
-        });
-        let saved = match observed.as_ref() {
-            Some(disk) if disk.is_bound(&settings, &instance)
+        let observed = Snapshot::read_candidate(&settings, &instance)?;
+        let saved = match &observed {
+            Observed::Valid(disk) if disk.is_bound(&settings, &instance)
                 && pinned.as_ref().map_or(true, |pin| pin == &disk.key_fingerprint) =>
             {
                 let mut saved = disk.clone();
@@ -80,7 +77,7 @@ impl Node {
                 }
                 Some(saved)
             }
-            None => None,
+            Observed::Missing => None,
             _ => {
                 log::warn!("Relay node: unusable snapshot, waiting for online registration");
                 None
@@ -168,9 +165,9 @@ impl Node {
         }
         disk.revoked = true;
         if writer.save(&disk).is_ok() {
-            current.observed = Some(disk);
+            current.observed = Observed::Valid(disk);
         } else if writer.discard_stale() {
-            current.observed = None;
+            current.observed = Observed::Missing;
         }
     }
 
@@ -184,7 +181,7 @@ impl Node {
             log::error!("Relay node: cannot lock snapshot, check storage before restart");
             return None;
         };
-        let disk = self.verify_observation(current, &writer).ok()??;
+        let disk = self.verify_observation(current, &writer, false).ok()??;
         let saved = current.saved.as_ref()?;
         if !disk.is_bound(&self.settings, &self.instance)
             || disk.key_fingerprint != saved.key_fingerprint

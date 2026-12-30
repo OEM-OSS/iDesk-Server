@@ -2,7 +2,7 @@
 use super::config::{check_directory, checked_uid, fingerprint, hex, read_private, Config, Settings};
 use hbb_common::{anyhow::Context, bail, log, ResultType};
 use serde_derive::{Deserialize, Serialize};
-use sodiumoxide::crypto::auth::hmacsha256;
+use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
     fs,
     io::{self, Write},
@@ -68,6 +68,14 @@ fn binding(settings: &Settings, instance: &str) -> String {
     hex(&state.finalize().0)
 }
 
+// Only readable private files may become a recovery baseline. Never keep
+// untrusted JSON or use a damaged snapshot to authorize offline operation.
+pub(super) enum Observed {
+    Missing,
+    Valid(Snapshot),
+    Unusable([u8; 32]),
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     schema: u32,
@@ -99,11 +107,11 @@ impl Snapshot {
 
     #[cfg(test)]
     pub fn load(settings: &Settings, instance: &str) -> ResultType<Option<Self>> {
-        let saved = Self::read_candidate(settings, instance)?;
-        if saved.as_ref().is_some_and(|disk| !disk.is_bound(settings, instance)) {
-            bail!("The saved relay configuration does not match this token");
+        match Self::read_candidate(settings, instance)? {
+            Observed::Missing => Ok(None),
+            Observed::Valid(saved) if saved.is_bound(settings, instance) => Ok(Some(saved)),
+            _ => bail!("The saved relay configuration is unusable or not bound to this token"),
         }
-        Ok(saved)
     }
 
     pub(super) fn is_bound(&self, settings: &Settings, instance: &str) -> bool {
@@ -112,18 +120,25 @@ impl Snapshot {
 
     // Inspect a previous token's snapshot only to compare it across a fresh
     // registration. It is never a usable configuration without is_bound().
-    pub(super) fn read_candidate(settings: &Settings, instance: &str) -> ResultType<Option<Self>> {
+    pub(super) fn read_candidate(settings: &Settings, instance: &str) -> ResultType<Observed> {
         if read_instance(&settings.dir)? != instance {
             bail!("The relay instance changed on disk");
         }
         let path = settings.dir.join(SNAPSHOT);
         match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Observed::Missing),
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
         let data = read_private(&path, MAX_BODY as u64)?;
-        let saved: Self = serde_json::from_slice(&data)?;
+        Ok(match Self::decode(settings, instance, &data) {
+            Ok(saved) => Observed::Valid(saved),
+            Err(_) => Observed::Unusable(sha256::hash(&data).0),
+        })
+    }
+
+    fn decode(settings: &Settings, instance: &str, data: &[u8]) -> ResultType<Self> {
+        let saved: Self = serde_json::from_slice(data)?;
         if saved.schema != 1 || saved.node_uid != settings.uid
             || saved.node_url != settings.url || saved.instance_uid != instance
             || saved.config_version != saved.config.config_version
@@ -132,7 +147,7 @@ impl Snapshot {
             bail!("The saved relay configuration does not match this deployment");
         }
         saved.config.validate(&settings.uid)?;
-        Ok(Some(saved))
+        Ok(saved)
     }
 
     #[cfg(test)]

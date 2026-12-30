@@ -2,7 +2,7 @@
 use super::{
     config::Config,
     heartbeat,
-    snapshot::{Snapshot, Writer, MAX_BODY},
+    snapshot::{Observed, Snapshot, Writer, MAX_BODY},
     Current, Node,
 };
 use hbb_common::{log, tokio::{self, time::sleep}, ResultType};
@@ -208,8 +208,16 @@ impl Sync {
                 Failure::Denied
             }
         })?;
-        let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let was_registered = self.registered;
+        if !was_registered {
+            // Registering changes the live boot at the console. Check before
+            // sending, then again on install; neither lock may span the HTTP call.
+            let mut state = self.node.state();
+            Self::check_generation(&state, generation)?;
+            let writer = Writer::acquire(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
+            self.node.verify_observation(&mut state, &writer, true)?;
+        }
+        let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
         match response.status() {
             StatusCode::OK => {
@@ -228,7 +236,7 @@ impl Sync {
                 let mut state = node.state();
                 Self::check_generation(&state, generation)?;
                 let writer = Writer::acquire(&node.settings.dir).map_err(|_| Failure::Storage)?;
-                node.verify_observation(&mut state, &writer)?;
+                node.verify_observation(&mut state, &writer, false)?;
                 Ok(self.confirm_locked(&mut state, true, supported))
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -324,10 +332,28 @@ impl Node {
     }
 
     pub(super) fn verify_observation(
-        &self, state: &mut Current, _writer: &Writer<'_>,
+        &self, state: &mut Current, _writer: &Writer<'_>, registration: bool,
     ) -> Result<Option<Snapshot>, Failure> {
-        match Snapshot::read_candidate(&self.settings, &self.instance) {
-            Ok(disk) if disk == state.observed => Ok(disk),
+        let disk = Snapshot::read_candidate(&self.settings, &self.instance);
+        match (&state.observed, disk) {
+            (Observed::Missing, Ok(Observed::Missing)) => Ok(None),
+            (Observed::Unusable(old), Ok(Observed::Unusable(hash)))
+                if registration && *old == hash => Ok(None),
+            (Observed::Valid(old), Ok(Observed::Valid(saved))) if *old == saved => Ok(Some(saved)),
+            (Observed::Valid(old), Ok(Observed::Valid(saved)))
+                if registration && !old.revoked && saved.revoked
+                    && !old.is_bound(&self.settings, &self.instance) =>
+            {
+                // The previous token may be denied while our POST is in flight.
+                // Advance the baseline so a subsequent rollback cannot pass.
+                let mut revoked = old.clone();
+                revoked.revoked = true;
+                if revoked != saved {
+                    return Err(self.ownership_conflict(state));
+                }
+                state.observed = Observed::Valid(revoked);
+                Ok(Some(saved))
+            }
             _ => Err(self.ownership_conflict(state)),
         }
     }
@@ -337,7 +363,7 @@ impl Node {
     }
 
     // Only an authenticated POST can recover our own known revocation, or
-    // replace the unchanged prior token observed at startup after rotation.
+    // replace an unchanged cold-start baseline after the volume preflight.
     fn install_registration(&self, config: Config, generation: u64) -> Result<(), Failure> {
         self.install_config(config, generation, true)
     }
@@ -355,7 +381,7 @@ impl Node {
             }
             Failure::Storage
         })?;
-        let disk = self.verify_observation(&mut state, &writer)?;
+        let disk = self.verify_observation(&mut state, &writer, registration)?;
         // An unchanged previous token's snapshot is a comparison baseline
         // only. A GET cannot authorize its adoption.
         if disk.as_ref().is_some_and(|s| !s.is_bound(&self.settings, &self.instance))
@@ -413,7 +439,7 @@ impl Node {
                     if disk.as_ref().is_some_and(|old| !old.revoked && old.config.enabled)
                         && writer.discard_stale()
                     {
-                        state.observed = None;
+                        state.observed = Observed::Missing;
                     }
                 }
             }
@@ -422,7 +448,7 @@ impl Node {
         self.control.apply(&next.config);
         log::info!("Relay node: applied configuration version {}, enabled={}",
             next.config.config_version, next.config.enabled);
-        state.observed = Some(next.clone());
+        state.observed = Observed::Valid(next.clone());
         state.saved = Some(next);
         Ok(())
     }
@@ -574,6 +600,241 @@ mod tests {
         };
         let exchange = async { tokio::join!(sync.poll(), serve).0 };
         tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap()
+    }
+
+    fn local_node(temp: &tempfile::TempDir, listener: &tokio::net::TcpListener) -> Arc<Node> {
+        let mut node = managed_node(temp);
+        Arc::get_mut(&mut node).unwrap().settings.url =
+            format!("http://{}", listener.local_addr().unwrap());
+        node
+    }
+
+    fn restart(node: &Node, token: &str) -> Settings {
+        Settings {
+            dir: node.settings.dir.clone(), uid: node.settings.uid.clone(),
+            url: node.settings.url.clone(), token: token.to_owned(),
+        }
+    }
+
+    fn prepare(settings: Settings) -> Arc<Node> {
+        Node::prepare(settings, None, 21117, "", Arc::new(RelayControl::new(true))).unwrap()
+    }
+
+    // Run the real POST preflight, HTTP exchange and installation, with a
+    // deterministic window between the two ownership checks.
+    async fn register_over_http(
+        sync: &mut Sync, listener: &tokio::net::TcpListener, during: impl std::future::Future<Output = ()>,
+    ) -> Result<bool, Failure> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let node = sync.node.clone();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(socket.read_line(&mut headers).await.unwrap() > 0);
+            }
+            assert!(headers.starts_with("POST /api/relay-node/register "));
+            let header = |name: &str| headers.lines().filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case(name)).unwrap().1.trim();
+            assert_eq!(header("X-IDesk-Boot-Id"), node.boot_id);
+            assert_eq!(header("Authorization"), format!("Bearer {}", node.settings.token));
+            let mut body = vec![0; header("Content-Length").parse::<usize>().unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let registration: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(registration["node_uid"], node.settings.uid);
+            assert_eq!(registration["instance_uid"], node.instance);
+            during.await;
+            let config = serde_json::to_string(&initial_config(&node)).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{config}",
+                config.len(),
+            );
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+        };
+        let exchange = async { tokio::join!(sync.poll(), serve).0 };
+        tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn registration_recovers_only_the_unchanged_private_cold_start_snapshot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for change in ["url", "uid", "broken", "config"] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = local_node(&temp, &listener);
+            old.install_registration(initial_config(&old), 0).unwrap();
+            let path = old.settings.dir.join("node_snapshot.json");
+            let mut settings = restart(&old, &old.settings.token);
+            match change {
+                "url" => {
+                    let mut original = restart(&old, &old.settings.token);
+                    original.url = "https://previous.example".into();
+                    Snapshot::new(&original, &old.instance, initial_config(&old)).unwrap()
+                        .save(&settings.dir).unwrap();
+                }
+                "uid" => settings.uid = uuid::Uuid::from_u128(2).to_string(),
+                "broken" => std::fs::write(&path, b"{broken").unwrap(),
+                "config" => {
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    value["config"]["limits"]["total"] = 0.into();
+                    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = std::fs::read(&path).unwrap();
+            let node = prepare(settings);
+            assert!(matches!(&node.state().observed, Observed::Unusable(hash)
+                if *hash == sodiumoxide::crypto::hash::sha256::hash(&before).0));
+            assert!(node.state().saved.is_none());
+            assert!(!node.control.accepting_new_pairs());
+            let mut sync = Sync::new(node.clone()).unwrap();
+            register_over_http(&mut sync, &listener, async {
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!node.control.accepting_new_pairs());
+            }).await.unwrap();
+            assert!(sync.registered && node.control.accepting_new_pairs(), "{change}");
+            assert!(!node.superseded());
+            assert!(matches!(&node.state().observed, Observed::Valid(_)));
+            let saved = Snapshot::load(&node.settings, &node.instance).unwrap().unwrap();
+            assert_eq!(saved.config, initial_config(&node));
+            assert!(!saved.revoked);
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_observation_rejects_edits_get_not_modified_and_denial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for action in ["during", "get", "304", "deny"] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = local_node(&temp, &listener);
+            old.install_registration(initial_config(&old), 0).unwrap();
+            let path = old.settings.dir.join("node_snapshot.json");
+            std::fs::write(&path, b"broken").unwrap();
+            let node = prepare(restart(&old, &old.settings.token));
+            let mut sync = Sync::new(node.clone()).unwrap();
+            match action {
+                "during" => {
+                    let result = register_over_http(&mut sync, &listener, async {
+                        std::fs::write(&path, b"edited").unwrap();
+                    }).await;
+                    assert!(matches!(result, Err(Failure::OwnershipConflict)));
+                }
+                "get" => assert!(matches!(node.install(initial_config(&node), 0),
+                    Err(Failure::OwnershipConflict))),
+                "304" => {
+                    let writer = Writer::acquire(&node.settings.dir).unwrap();
+                    assert!(matches!(node.verify_observation(&mut node.state(), &writer, false),
+                        Err(Failure::OwnershipConflict)));
+                }
+                "deny" => node.deny(),
+                _ => unreachable!(),
+            }
+            assert!(node.superseded() && node.state().ownership_conflict);
+            assert!(sync.request().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(),
+                if action == "during" { b"edited" } else { b"broken" });
+        }
+    }
+
+    #[tokio::test]
+    async fn register_preflight_sends_nothing_when_locked_or_already_taken_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = local_node(&temp, &listener);
+        let mut cfg = initial_config(&first);
+        first.install_registration(cfg.clone(), 0).unwrap();
+        let mut sync = Sync::new(first.clone()).unwrap();
+        assert!(!sync.registered);
+        let writer = Writer::acquire(&first.settings.dir).unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), sync.poll()).await.unwrap(),
+            Err(Failure::Storage)));
+        assert!(!first.superseded());
+        drop(writer);
+
+        let second = prepare(restart(&first, &first.settings.token));
+        cfg.config_version += 1;
+        second.install_registration(cfg, 0).unwrap();
+        let mut active = Sync::new(second.clone()).unwrap();
+        active.confirm(false, 0, true).unwrap();
+        let generation = second.report_generation().unwrap();
+        let path = first.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        crate::relay_server::tests::assert_listener_drain(first.control.clone(), async {
+            let result = tokio::time::timeout(Duration::from_secs(1), sync.poll()).await.unwrap();
+            assert!(matches!(result, Err(Failure::OwnershipConflict)));
+        }).await;
+        assert!(first.superseded());
+        assert!(sync.request().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(second.control.accepting_new_pairs());
+        assert_eq!(second.report_generation(), Some(generation));
+        assert!(second.heartbeat_context().is_some());
+    }
+
+    #[tokio::test]
+    async fn token_rotation_accepts_only_the_prior_tokens_revocation_before_or_during_post() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for when in ["before", "during", "rollback", "changed"] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = local_node(&temp, &listener);
+            old.install_registration(initial_config(&old), 0).unwrap();
+            let mut previous = Sync::new(old.clone()).unwrap();
+            previous.confirm(false, 0, true).unwrap();
+            let new = prepare(restart(&old, &"b".repeat(48)));
+            let mut sync = Sync::new(new.clone()).unwrap();
+            let path = old.settings.dir.join("node_snapshot.json");
+            let original = std::fs::read(&path).unwrap();
+            if matches!(when, "before" | "rollback") {
+                assert!(matches!(poll_get(&mut previous, &listener, "401 Unauthorized").await,
+                    Err(Failure::Denied)));
+            }
+            let result = register_over_http(&mut sync, &listener, async {
+                if matches!(when, "during" | "changed") {
+                    assert!(matches!(poll_get(&mut previous, &listener, "401 Unauthorized").await,
+                        Err(Failure::Denied)));
+                }
+                let mut disk = Snapshot::load(&old.settings, &old.instance).unwrap().unwrap();
+                assert!(disk.revoked);
+                if when == "rollback" {
+                    std::fs::write(&path, &original).unwrap();
+                } else if when == "changed" {
+                    disk.config.name.push_str("-other");
+                    disk.save(&old.settings.dir).unwrap();
+                }
+            }).await;
+            if matches!(when, "rollback" | "changed") {
+                assert!(matches!(result, Err(Failure::OwnershipConflict)));
+                assert!(new.superseded());
+                assert!(Snapshot::load(&old.settings, &old.instance).unwrap().is_some());
+            } else {
+                result.unwrap();
+                assert!(sync.registered && new.control.accepting_new_pairs());
+                assert!(!new.state().ownership_conflict);
+                assert!(!Snapshot::load(&new.settings, &new.instance).unwrap().unwrap().revoked);
+                assert!(Snapshot::load(&old.settings, &old.instance).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_snapshot_never_becomes_a_recovery_baseline() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let old = managed_node(&temp);
+        old.install_registration(initial_config(&old), 0).unwrap();
+        let path = old.settings.dir.join("node_snapshot.json");
+        let start = || Node::prepare(restart(&old, &old.settings.token), None, 21117, "",
+            Arc::new(RelayControl::new(true)));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(start().is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let target = path.with_extension("original");
+        std::fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(start().is_err());
     }
 
     #[tokio::test]
