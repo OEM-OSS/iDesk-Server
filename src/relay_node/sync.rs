@@ -642,6 +642,7 @@ mod tests {
             let header = |name: &str| headers.lines().filter_map(|line| line.split_once(':'))
                 .find(|(k, _)| k.eq_ignore_ascii_case(name)).unwrap().1.trim();
             assert_eq!(header("X-IDesk-Boot-Id"), node.boot_id);
+            assert_eq!(header("X-IDesk-Heartbeat-Capability"), "1");
             assert_eq!(header("Authorization"), format!("Bearer {}", node.settings.token));
             let mut body = vec![0; header("Content-Length").parse::<usize>().unwrap()];
             socket.read_exact(&mut body).await.unwrap();
@@ -651,7 +652,7 @@ mod tests {
             during.await;
             let config = serde_json::to_string(&initial_config(&node)).unwrap();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{config}",
+                "HTTP/1.1 200 OK\r\nX-IDesk-Heartbeat: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{config}",
                 config.len(),
             );
             socket.get_mut().write_all(response.as_bytes()).await.unwrap();
