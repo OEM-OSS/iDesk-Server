@@ -49,10 +49,12 @@ struct Console {
     status: StatusCode,
     body: Value,
     registrations: Vec<Value>,
+    polls: usize,
     applied: Option<u64>,
     reports: Vec<Value>,
     deny_reports: bool,
     heartbeat_enabled: bool,
+    supersede: bool,
     boots: Vec<String>,
     heartbeats: Vec<(usize, Value)>,
 }
@@ -97,6 +99,7 @@ async fn poll(
     if !authenticated(&headers, &c, false) {
         return (StatusCode::FORBIDDEN, HeaderMap::new(), Json(Value::Null));
     }
+    c.polls += 1;
     c.applied = headers.get("x-idesk-applied-version")
         .and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
     configuration(&c)
@@ -104,28 +107,35 @@ async fn poll(
 
 async fn heartbeat(
     Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
+) -> (StatusCode, HeaderMap, Json<Value>) {
     let mut c = state.lock().unwrap();
+    let mut out = HeaderMap::new();
     let fingerprint: String = sodiumoxide::crypto::hash::sha256::hash(&[7; 32])
         .0.iter().map(|b| format!("{b:02x}")).collect();
     if !authenticated(&headers, &c, false)
         || headers.get("x-idesk-key-fingerprint").and_then(|v| v.to_str().ok()) != Some(fingerprint.as_str())
     {
-        return (StatusCode::UNAUTHORIZED, Json(Value::Null));
+        return (StatusCode::UNAUTHORIZED, out, Json(Value::Null));
     }
     let registrations = c.registrations.len();
     c.heartbeats.push((registrations, body));
-    if c.heartbeats.len() == 1 {
-        return (StatusCode::CONFLICT, Json(Value::Null));
+    if c.supersede {
+        out.insert("x-idesk-boot-superseded", HeaderValue::from_static("1"));
     }
-    (StatusCode::OK, Json(json!({"accepted":true, "interval_seconds":10})))
+    if c.supersede || c.heartbeats.len() == 1 {
+        return (StatusCode::CONFLICT, out, Json(Value::Null));
+    }
+    (StatusCode::OK, out, Json(json!({"accepted":true, "interval_seconds":10})))
 }
 
 async fn report(
     Extension(state): Extension<State>, headers: HeaderMap, Json(body): Json<Value>,
 ) -> StatusCode {
     let mut c = state.lock().unwrap();
-    if !authenticated(&headers, &c, false) {
+    if !authenticated(&headers, &c, false)
+        || headers.get("accept").and_then(|v| v.to_str().ok()) != Some("application/json")
+        || headers.get("x-idesk-boot-id").and_then(|v| v.to_str().ok()) != c.boots.last().map(String::as_str)
+    {
         return StatusCode::FORBIDDEN;
     }
     c.reports.push(body);
@@ -140,9 +150,9 @@ async fn report(
 
 fn console(body: Value) -> (String, State) {
     let state = Arc::new(Mutex::new(Console {
-        status: StatusCode::OK, body, registrations: Vec::new(), applied: None,
+        status: StatusCode::OK, body, registrations: Vec::new(), polls: 0, applied: None,
         reports: Vec::new(), deny_reports: false,
-        heartbeat_enabled: false, boots: Vec::new(), heartbeats: Vec::new(),
+        heartbeat_enabled: false, supersede: false, boots: Vec::new(), heartbeats: Vec::new(),
     }));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/desk", listener.local_addr().unwrap());
@@ -180,6 +190,26 @@ fn command(binary: &str, dir: &Path, url: &str) -> Command {
         .env("IDESK_NODE_TOKEN_FILE", dir.join("node_token"))
         .env("IDESK_NODE_DATA_DIR", dir.join("data"));
     cmd
+}
+
+#[test]
+fn preflight_checks_trusted_proxies_for_both_roles() {
+    let dir = fixture();
+    let binary = env!("CARGO_BIN_EXE_idesk-utils");
+    for (value, valid) in [("127.0.0.1/32,::1/128", true), ("127.0.0.1/32,bad", false)] {
+        fs::write(dir.path().join(".env"), format!("TRUSTED_PROXIES={value}\n")).unwrap();
+        let hbbs = Command::new(binary).current_dir(dir.path()).env_clear()
+            .args(["check-config", "hbbs"]).output().unwrap();
+        let hbbr = command(binary, dir.path(), "https://desk.example.com")
+            .args(["check-config", "hbbr"]).env("TRUSTED_PROXIES", value).output().unwrap();
+        for out in [hbbs, hbbr] {
+            assert_eq!(out.status.success(), valid);
+            if !valid {
+                assert!(String::from_utf8_lossy(&out.stderr).contains("invalid trusted proxy"));
+            }
+        }
+    }
+    assert!(!dir.path().join("data").exists());
 }
 
 #[test]
@@ -371,6 +401,82 @@ async fn heartbeat_requires_registration_and_conflict_wakes_a_slow_config_poller
 }
 
 #[tokio::test]
+async fn superseded_boot_drains_reports_and_stays_idle_until_signalled() {
+    let port = 31576;
+    let dir = fixture();
+    let root = dir.path();
+    let (url, state) = console(config(port, 1, true, 512));
+    let mut relay = start(root, &url, port);
+    listening(port).await;
+    let mut a = join(port, "drain", "").await;
+    let mut b = join(port, "drain", "123456789").await;
+    transfer(&mut a, &mut b).await;
+    // Negotiate heartbeats only after the pair has actually exchanged data.
+    {
+        let mut c = state.lock().unwrap();
+        c.heartbeat_enabled = true;
+        c.supersede = true;
+    }
+    until(|| !state.lock().unwrap().heartbeats.is_empty()).await;
+    timeout(Duration::from_secs(3), async {
+        for target in [port, port + 2] {
+            while TcpStream::connect(("127.0.0.1", target)).await.is_ok() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }).await.expect("superseded boot still listening");
+    transfer(&mut b, &mut a).await;
+    let path = root.join("data/node_snapshot.json");
+    let before = fs::read(&path).unwrap();
+    {
+        let mut c = state.lock().unwrap();
+        assert_eq!(c.heartbeats[0].1["active_pairs"], 1);
+        assert_eq!(c.heartbeats[0].1["boot_id"], c.boots[0]);
+        c.reports.clear();
+        c.deny_reports = true;
+    }
+    drop((a, b));
+    // The mock accepts the request only with the original instance and boot.
+    timeout(Duration::from_secs(6), async {
+        while state.lock().unwrap().reports.is_empty() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("missing final close");
+    let polls = state.lock().unwrap().polls;
+    sleep(Duration::from_millis(1400)).await; // one full config interval plus jitter
+    {
+        let c = state.lock().unwrap();
+        assert_eq!(c.reports.len(), 1);
+        let rows = c.reports[0]["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["uuid"], "drain");
+        assert!(rows[0]["ended_at"].is_u64());
+        assert_eq!(rows[0]["bytes"], 64);
+        assert_eq!(c.polls, polls);
+        assert_eq!(c.registrations.len(), 2);
+        assert_eq!(c.heartbeats.len(), 1);
+    }
+    assert_eq!(fs::read(path).unwrap(), before, "final 401 must not revoke shared state");
+    assert!(relay.0.try_wait().unwrap().is_none(), "supervisor would restart this boot");
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(relay.0.id()).unwrap();
+        assert!(pid > 0);
+        // SAFETY: Relay still owns this child and has not reaped it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(status) = relay.0.try_wait().unwrap() {
+                    break status;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("idle relay ignored SIGTERM");
+        assert!(status.success());
+    }
+}
+
+#[tokio::test]
 async fn live_policy_drains_instead_of_dropping_sessions() {
     let port = 31536;
     let dir = fixture();
@@ -402,6 +508,28 @@ async fn live_policy_drains_instead_of_dropping_sessions() {
     until(|| snapshot(root)["revoked"] == true).await;
     refuses_new_pairs(port).await;
     transfer(&mut a, &mut b).await;
+}
+
+#[tokio::test]
+async fn configuration_identity_conflict_pauses_pairs_until_the_pinned_node_registers_again() {
+    let port = 31566;
+    let dir = fixture();
+    let root = dir.path();
+    let (url, state) = console(config(port, 1, true, 512));
+    let _relay = start(root, &url, port);
+    until(|| state.lock().unwrap().applied == Some(1)).await;
+    let mut a = join(port, "active", "").await;
+    let mut b = join(port, "active", "123456789").await;
+    transfer(&mut a, &mut b).await;
+    state.lock().unwrap().status = StatusCode::CONFLICT;
+    until(|| snapshot(root)["revoked"] == true).await;
+    refuses_new_pairs(port).await;
+    transfer(&mut a, &mut b).await;
+    state.lock().unwrap().status = StatusCode::OK;
+    until(|| snapshot(root)["revoked"] == false).await;
+    let mut c = join(port, "new", "").await;
+    let mut d = join(port, "new", "123456789").await;
+    transfer(&mut c, &mut d).await;
 }
 
 #[tokio::test]

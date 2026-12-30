@@ -1,8 +1,9 @@
 //! Process-local counters. Only the heartbeat worker tracks sample windows.
 use super::procfs;
+use hbb_common::tokio::sync::Notify;
 use serde_derive::Serialize;
 use std::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}},
     time::Instant,
 };
 
@@ -10,6 +11,7 @@ pub(crate) static COUNTERS: Counters = Counters::new();
 
 pub(crate) struct Counters {
     active: AtomicUsize,
+    drained: Notify,
     waiting: AtomicUsize,
     forwarded: AtomicU64,
 }
@@ -18,6 +20,7 @@ impl Counters {
     pub(crate) const fn new() -> Self {
         Self {
             active: AtomicUsize::new(0),
+            drained: Notify::const_new(),
             waiting: AtomicUsize::new(0),
             forwarded: AtomicU64::new(0),
         }
@@ -27,9 +30,20 @@ impl Counters {
         self.waiting.store(len, Relaxed);
     }
 
-    #[cfg(test)]
     pub(crate) fn active_pairs(&self) -> usize {
-        self.active.load(Relaxed)
+        self.active.load(Acquire)
+    }
+
+    // The listener has stopped and no new pair can be admitted. Register
+    // before checking the count so the last drop cannot race past the wait.
+    pub(crate) async fn wait_for_drain(&self) {
+        loop {
+            let drained = self.drained.notified();
+            if self.active_pairs() == 0 {
+                return;
+            }
+            drained.await;
+        }
     }
 
     pub(crate) fn waiting_pairs(&self) -> usize {
@@ -55,7 +69,9 @@ pub(crate) struct ActivePair<'a>(&'a Counters);
 
 impl Drop for ActivePair<'_> {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Relaxed);
+        if self.0.active.fetch_sub(1, Release) == 1 {
+            self.0.drained.notify_waiters();
+        }
     }
 }
 
@@ -87,7 +103,7 @@ impl Sampler {
         let (cpu_pct, rss_bytes) = self.process.sample();
         Sample {
             sample_ms,
-            active_pairs: COUNTERS.active.load(Relaxed),
+            active_pairs: COUNTERS.active_pairs(),
             waiting_pairs: COUNTERS.waiting_pairs(),
             forwarded_bytes_total: bytes.to_string(),
             throughput_bps,

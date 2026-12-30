@@ -24,7 +24,7 @@ pub(crate) const WRITE_TIMEOUT: u64 = 5_000;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Replies a connection may be owed at once: one per punch hole or relay
 /// request it sent, as many attempts as a client makes.
-const MAX_PENDING_REPLIES: u8 = 8;
+pub(crate) const MAX_PENDING_REPLIES: u8 = 8;
 
 #[derive(Clone)]
 pub(crate) struct Connection {

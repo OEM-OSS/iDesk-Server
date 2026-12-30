@@ -10,10 +10,11 @@
 //! device carry a UDP address or an IPv6 address back. Everything here is
 //! bounded; see the constants.
 
-use crate::common::norm_ip;
+#[cfg(test)]
+use std::net::Ipv6Addr;
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -40,15 +41,7 @@ pub const MAX_OLD_CLIENTS: usize = 100_000;
 const OLD_CLIENT_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The rate limiter key of an address: the IPv4 address, or the IPv6 /64.
-pub fn ip_key(ip: IpAddr) -> IpAddr {
-    match norm_ip(ip) {
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        v4 => v4,
-    }
-}
+pub(crate) use crate::common::admission::ip_key;
 
 /// Whether `a` and `b` are the same host as far as replies go: equal IPv4
 /// addresses, or IPv6 addresses in the same /64.

@@ -66,6 +66,10 @@ struct Heartbeat<'a> {
 }
 
 impl Node {
+    pub(crate) async fn wait_for_supersession(&self) {
+        self.control.superseded().await;
+    }
+
     pub(super) fn heartbeat_context(&self) -> Option<(u64, u64, String)> {
         let state = self.state();
         let lease = state.binding.lease()?;
@@ -76,9 +80,17 @@ impl Node {
     // A late response cannot revoke a newer registration. Do not acknowledge
     // configuration from this path, even when the metric was accepted.
     pub(super) fn heartbeat_response(
-        &self, lease: u64, status: StatusCode, retry: Option<&str>,
+        &self, lease: u64, status: StatusCode, headers: &header::HeaderMap,
     ) -> Duration {
         let mut state = self.state();
+        // This response identifies the process, even if its lease was paused
+        // during the request. Never revoke a snapshot shared with the new boot.
+        if status == StatusCode::CONFLICT
+            && headers.get("X-IDesk-Boot-Superseded").is_some_and(|value| value == "1")
+        {
+            self.supersede_locked(&mut state);
+            return INTERVAL;
+        }
         if state.binding.lease() != Some(lease) {
             return INTERVAL;
         }
@@ -86,7 +98,6 @@ impl Node {
         match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 self.deny_locked(&mut state);
-                self.register_again.notify_one();
             }
             StatusCode::CONFLICT => {
                 state.binding.active = false;
@@ -94,6 +105,7 @@ impl Node {
                 self.register_again.notify_one();
             }
             StatusCode::TOO_MANY_REQUESTS => {
+                let retry = headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok());
                 return INTERVAL.max(Duration::from_secs(retry_after(retry.unwrap_or_default())));
             }
             _ => {}
@@ -107,7 +119,7 @@ pub(super) async fn run(node: Arc<Node>, client: Client) {
     let mut sampler = metrics::Sampler::new();
     let mut seq = 0;
     let mut failing = false;
-    loop {
+    while !node.superseded() {
         let Some((lease, applied_version, fingerprint)) = node.heartbeat_context() else {
             node.heartbeat_ready.notified().await;
             continue;
@@ -133,9 +145,11 @@ pub(super) async fn run(node: Arc<Node>, client: Client) {
             .send().await;
         let (next, ok) = match result {
             Ok(response) => {
-                let retry = response.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok());
                 let status = response.status();
-                let interval = node.heartbeat_response(lease, status, retry);
+                let interval = node.heartbeat_response(lease, status, response.headers());
+                if node.superseded() {
+                    return;
+                }
                 // Retry-After is relative to receiving the response.
                 let base = if status == StatusCode::TOO_MANY_REQUESTS {
                     tokio::time::Instant::now()

@@ -6,6 +6,7 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
+use crate::common::admission::{ip_key, retry_accept, Permit, Quota};
 use crate::relay_node::{
     config::{Config, Settings},
     metrics::{Counters, COUNTERS},
@@ -26,7 +27,7 @@ use hbb_common::{
         self,
         io::AsyncReadExt,
         net::{TcpListener, TcpStream},
-        sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore},
+        sync::{Mutex, Notify, RwLock},
         time::{interval, Duration},
     },
     ResultType,
@@ -60,6 +61,8 @@ struct Waiting {
 // Match an existing waiter even at capacity. Only new waiters consume
 // quota, using the verified WebSocket client address behind a proxy.
 const MAX_HANDSHAKES: usize = 1024;
+const MAX_HANDSHAKES_PER_IP: usize = 64;
+const REQUEST_RELAY_TIMEOUT_MS: u64 = 10_000;
 const MAX_WAITING: usize = 4096;
 const MAX_WAITING_PER_IP: usize = 128;
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,7 +89,7 @@ impl<'a> Waiters<'a> {
     }
 
     fn insert(&mut self, uuid: String, waiting: Waiting) -> bool {
-        let ip = crate::common::norm_ip(waiting.addr.ip());
+        let ip = ip_key(waiting.addr.ip());
         if self.by_uuid.len() >= MAX_WAITING
             || self.by_ip.get(&ip).copied().unwrap_or_default() >= MAX_WAITING_PER_IP
             || self.by_uuid.contains_key(&uuid)
@@ -100,7 +103,7 @@ impl<'a> Waiters<'a> {
     }
 
     fn release(by_ip: &mut HashMap<IpAddr, usize>, waiting: &Waiting) {
-        let ip = crate::common::norm_ip(waiting.addr.ip());
+        let ip = ip_key(waiting.addr.ip());
         if let Some(count) = by_ip.get_mut(&ip) {
             *count -= 1;
             if *count == 0 {
@@ -132,7 +135,7 @@ impl<'a> Waiters<'a> {
 
 lazy_static::lazy_static! {
     static ref PEERS: Mutex<Waiters<'static>> = Mutex::new(Waiters::new(&COUNTERS));
-    static ref HANDSHAKES: Arc<Semaphore> = Arc::new(Semaphore::new(MAX_HANDSHAKES));
+    static ref HANDSHAKES: Arc<Quota> = Quota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -150,6 +153,8 @@ pub(crate) struct RelayControl {
     limiter: Limiter,
     accept_new_pairs: AtomicBool,
     generation: AtomicUsize,
+    superseded: AtomicBool,
+    stop: Notify,
     managed: bool,
     rates: std::sync::RwLock<Option<SessionRates>>,
 }
@@ -180,6 +185,8 @@ impl RelayControl {
             limiter: Limiter::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _),
             accept_new_pairs: AtomicBool::new(!managed),
             generation: AtomicUsize::new(0),
+            superseded: AtomicBool::new(false),
+            stop: Notify::new(),
             managed,
             rates: std::sync::RwLock::new(None),
         }
@@ -188,6 +195,21 @@ impl RelayControl {
     pub(crate) fn pause(&self) {
         if self.accept_new_pairs.swap(false, Ordering::SeqCst) {
             self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn supersede(&self) {
+        self.pause();
+        self.superseded.store(true, Ordering::SeqCst);
+        self.stop.notify_waiters();
+    }
+
+    pub(crate) async fn superseded(&self) {
+        // A broadcast after notified() is created counts even before its
+        // first poll. The flag also covers a worker that starts too late.
+        let stop = self.stop.notified();
+        if !self.superseded.load(Ordering::SeqCst) {
+            stop.await;
         }
     }
 
@@ -218,6 +240,7 @@ impl RelayControl {
 
     pub(crate) fn accepting_new_pairs(&self) -> bool {
         self.accept_new_pairs.load(Ordering::SeqCst)
+            && !self.superseded.load(Ordering::SeqCst)
     }
 
     pub(crate) fn accepts(&self, generation: usize) -> bool {
@@ -228,7 +251,7 @@ impl RelayControl {
 struct Handshake {
     control: Arc<RelayControl>,
     generation: usize,
-    permit: OwnedSemaphorePermit,
+    permit: Permit,
 }
 
 const BLACKLIST_FILE: &str = "blacklist.txt";
@@ -324,18 +347,30 @@ pub async fn start_with_bind(
     if pending_node.is_none() {
         crate::relay_report::start();
     }
-    let main_task = async move {
-        loop {
-            let tcp = crate::common::listen_tcp(bind_addr, port).await?;
-            let ws = crate::common::listen_tcp(bind_addr, port2).await?;
-            let console = crate::common::listen_console(bind_addr, port).await?;
-            log::info!("Listening on tcp :{}", port);
-            log::info!("Listening on websocket :{}", port2);
-            if let Some((node, sync)) = pending_node.take() {
-                node.start(sync);
+    let main_task = async {
+        let mut reporter = None;
+        let listeners = async {
+            loop {
+                let tcp = crate::common::listen_tcp(bind_addr, port).await?;
+                let ws = crate::common::listen_tcp(bind_addr, port2).await?;
+                let console = crate::common::listen_console(bind_addr, port).await?;
+                log::info!("Listening on tcp :{}", port);
+                log::info!("Listening on websocket :{}", port2);
+                if let Some((node, sync)) = pending_node.take() {
+                    reporter = Some(node.start(sync));
+                }
+                accept_connections(tcp, ws, console, &key, &control).await;
             }
-            io_loop(tcp, ws, console, &key, &control).await;
+        };
+        io_loop(listeners, &control, &PEERS).await?;
+        COUNTERS.wait_for_drain().await;
+        if let Some(reporter) = reporter {
+            reporter.finish().await;
         }
+        // Returning success here would let a process supervisor restart
+        // this boot and displace its replacement. Only the signal arm exits.
+        log::warn!("Relay node: superseded boot drained, waiting for a shutdown signal");
+        std::future::pending::<ResultType<()>>().await
     };
     tokio::select!(
         res = main_task => res,
@@ -343,53 +378,47 @@ pub async fn start_with_bind(
     )
 }
 
+fn scaled_limit(raw: &str, scale: f64) -> Option<usize> {
+    let value = raw.parse::<f64>().ok()? * scale;
+    (value.is_finite() && value >= 1.0 && value < usize::MAX as f64)
+        .then(|| value as usize)
+}
+
+fn start_delay(raw: &str) -> Option<usize> {
+    raw.parse::<usize>().ok()?.checked_mul(1_000).filter(|v| *v > 0)
+}
+
 fn check_params() {
-    let tmp = crate::common::get_arg("DOWNGRADE_THRESHOLD")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        DOWNGRADE_THRESHOLD_100.store((tmp * 100.) as _, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("DOWNGRADE_THRESHOLD"), 100.0) {
+        DOWNGRADE_THRESHOLD_100.store(value, Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_THRESHOLD: {}",
         DOWNGRADE_THRESHOLD_100.load(Ordering::SeqCst) as f64 / 100.
     );
-    let tmp = crate::common::get_arg("DOWNGRADE_START_CHECK")
-        .parse::<usize>()
-        .unwrap_or(0);
-    if tmp > 0 {
-        DOWNGRADE_START_CHECK.store(tmp * 1000, Ordering::SeqCst);
+    if let Some(value) = start_delay(&crate::common::get_arg("DOWNGRADE_START_CHECK")) {
+        DOWNGRADE_START_CHECK.store(value, Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_START_CHECK: {}s",
         DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000
     );
-    let tmp = crate::common::get_arg("LIMIT_SPEED")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        LIMIT_SPEED.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("LIMIT_SPEED"), 1_048_576.0) {
+        LIMIT_SPEED.store(value, Ordering::SeqCst);
     }
     log::info!(
         "LIMIT_SPEED: {}Mb/s",
         LIMIT_SPEED.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("TOTAL_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        TOTAL_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("TOTAL_BANDWIDTH"), 1_048_576.0) {
+        TOTAL_BANDWIDTH.store(value, Ordering::SeqCst);
     }
-
     log::info!(
         "TOTAL_BANDWIDTH: {}Mb/s",
         TOTAL_BANDWIDTH.load(Ordering::SeqCst) as f64 / 1024. / 1024.
     );
-    let tmp = crate::common::get_arg("SINGLE_BANDWIDTH")
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if tmp > 0. {
-        SINGLE_BANDWIDTH.store((tmp * 1024. * 1024.) as usize, Ordering::SeqCst);
+    if let Some(value) = scaled_limit(&crate::common::get_arg("SINGLE_BANDWIDTH"), 1_048_576.0) {
+        SINGLE_BANDWIDTH.store(value, Ordering::SeqCst);
     }
     log::info!(
         "SINGLE_BANDWIDTH: {}Mb/s",
@@ -487,10 +516,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("downgrade-threshold" | "dt") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        DOWNGRADE_THRESHOLD_100.store((v * 100.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 100.0) {
+                    DOWNGRADE_THRESHOLD_100.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -501,10 +528,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("downgrade-start-check" | "t") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<usize>() {
-                    if v > 0 {
-                        DOWNGRADE_START_CHECK.store(v * 1000, Ordering::SeqCst);
-                    }
+                if let Some(value) = start_delay(v) {
+                    DOWNGRADE_START_CHECK.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!("{}s\n", DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000);
@@ -512,10 +537,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("limit-speed" | "ls") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        LIMIT_SPEED.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    LIMIT_SPEED.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -526,11 +549,9 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("total-bandwidth" | "tb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        TOTAL_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                        control.limiter.set_speed_limit(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    TOTAL_BANDWIDTH.store(value, Ordering::SeqCst);
+                    control.limiter.set_speed_limit(value as _);
                 }
             } else {
                 res = format!(
@@ -541,10 +562,8 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
         }
         Some("single-bandwidth" | "sb") => {
             if let Some(v) = fds.next() {
-                if let Ok(v) = v.parse::<f64>() {
-                    if v > 0. {
-                        SINGLE_BANDWIDTH.store((v * 1024. * 1024.) as _, Ordering::SeqCst);
-                    }
+                if let Some(value) = scaled_limit(v, 1_048_576.0) {
+                    SINGLE_BANDWIDTH.store(value, Ordering::SeqCst);
                 }
             } else {
                 res = format!(
@@ -583,6 +602,23 @@ async fn check_cmd(cmd: &str, control: &RelayControl) -> String {
 }
 
 async fn io_loop(
+    listeners: impl std::future::Future<Output = ResultType<()>>,
+    control: &RelayControl,
+    peers: &Mutex<Waiters<'_>>,
+) -> ResultType<()> {
+    // Cancel the whole bind/accept loop, including temporary accept backoff.
+    // All three sockets must be gone before waiting for the last relay.
+    tokio::select! {
+        biased;
+        _ = control.superseded() => {
+            peers.lock().await.discard_previous_generation(control.generation.load(Ordering::SeqCst));
+            Ok(())
+        }
+        result = listeners => result,
+    }
+}
+
+async fn accept_connections(
     listener: TcpListener,
     listener2: TcpListener,
     listener_console: Option<TcpListener>,
@@ -604,6 +640,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("listener.accept failed: {}", err);
                        break;
                     }
@@ -616,6 +653,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, true).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("listener2.accept failed: {}", err);
                        break;
                     }
@@ -628,6 +666,7 @@ async fn io_loop(
                         handle_connection(stream, addr, control, key, false).await;
                     }
                     Err(err) => {
+                       if retry_accept(&err).await { continue; }
                        log::error!("console listener.accept failed: {}", err);
                        break;
                     }
@@ -645,18 +684,26 @@ async fn handle_connection(
     ws: bool,
 ) {
     let ip = crate::common::norm_ip(addr.ip());
+    let Some(permit) = HANDSHAKES.acquire(ip) else { return };
     if !ws && ip.is_loopback() {
         let control = control.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = stream;
             let mut buffer = [0; 1024];
-            if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
+            let command = async {
+                let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await else { return };
                 if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
                     let res = check_cmd(data, &control).await;
                     if let Err(err) = crate::common::write_console_reply(&mut stream, &res).await {
                         log::warn!("Failed to send hbbr console reply: {err}");
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = control.superseded() => {}
+                _ = command => {}
             }
         });
         return;
@@ -670,7 +717,6 @@ async fn handle_connection(
         log::info!("{} blocked", ip);
         return;
     }
-    let Ok(permit) = HANDSHAKES.clone().try_acquire_owned() else { return };
     let key = key.to_owned();
     let handshake = Handshake { control: control.clone(), generation, permit };
     tokio::spawn(async move {
@@ -683,7 +729,7 @@ async fn make_pair(
     mut addr: SocketAddr,
     key: &str,
     ws: bool,
-    handshake: Handshake,
+    mut handshake: Handshake,
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -694,15 +740,17 @@ async fn make_pair(
             Ok(response)
         };
         let stream = ReadBudget::new(stream);
-        let ws_stream = timeout(
-            5_000,
-            tokio_tungstenite::accept_hdr_async_with_config(
-                stream,
-                callback,
-                Some(relay_ws_config()),
-            ),
-        )
-        .await??;
+        let upgrade = tokio_tungstenite::accept_hdr_async_with_config(
+            stream, callback, Some(relay_ws_config()),
+        );
+        let ws_stream = tokio::select! {
+            biased;
+            _ = handshake.control.superseded() => return Ok(()),
+            result = timeout(5_000, upgrade) => result??,
+        };
+        if !handshake.permit.reassign(addr.ip()) {
+            return Ok(());
+        }
         if BLOCKLIST.read().await.get(&addr.ip().to_string()).is_some() {
             log::info!("{} blocked", addr.ip());
             return Ok(());
@@ -722,7 +770,12 @@ async fn make_pair_(
     key: &str,
     handshake: Handshake,
 ) {
-    let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await else { return };
+    let request = tokio::select! {
+        biased;
+        _ = handshake.control.superseded() => return,
+        result = timeout(REQUEST_RELAY_TIMEOUT_MS, stream.recv()) => result,
+    };
+    let Ok(Some(Ok(bytes))) = request else { return };
     let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
     let Some(rendezvous_message::Union::RequestRelay(rf)) = request.union else { return };
     if !key.is_empty() && rf.licence_key != key {
@@ -754,6 +807,9 @@ async fn make_pair_(
         }
         return;
     };
+    // Reserve under the same lock used by shutdown to discard waiters.
+    // Otherwise a matching handshake could join after drain observed zero.
+    let _active_pair = COUNTERS.paired();
     drop(peers);
     drop(permit);
 
@@ -763,7 +819,6 @@ async fn make_pair_(
     if listed(&BLOCKLIST, &ips).await || !control.accepts(generation) {
         return;
     }
-    let _active_pair = COUNTERS.paired();
     let rates = control.rates.read().unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(SessionRates::legacy);
     log::info!("Relay request from {} got paired", addr);
@@ -811,9 +866,9 @@ async fn relay(
     carried: &mut usize,
 ) -> ResultType<()> {
     let mut tm = std::time::Instant::now();
-    let mut elapsed = 0;
-    let mut total = 0;
-    let mut total_s = 0;
+    let mut elapsed = 0_usize;
+    let mut total = 0_usize;
+    let mut total_s = 0_usize;
     let mut highest_s = 0;
     let mut downgrade: bool = false;
     let mut blacked = listed(&BLACKLIST, ips).await;
@@ -828,7 +883,6 @@ async fn relay(
         tokio::select! {
             res = peer.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -836,19 +890,19 @@ async fn relay(
                         limiter.consume(nb).await;
                     }
                     total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    *carried += bytes.len();
+                    total = total.saturating_add(nb);
+                    total_s = total_s.saturating_add(nb);
+                    *carried = carried.saturating_add(bytes.len());
                     if !bytes.is_empty() {
                         send_timed(stream, bytes.into(), &COUNTERS).await?;
                     }
+                    last_recv_time = std::time::Instant::now();
                 } else {
                     break;
                 }
             },
             res = stream.recv() => {
                 if let Some(Ok(bytes)) = res {
-                    last_recv_time = std::time::Instant::now();
                     let nb = bytes.len() * 8;
                     if blacked || downgrade {
                         blacklist_limiter.consume(nb).await;
@@ -856,12 +910,13 @@ async fn relay(
                         limiter.consume(nb).await;
                     }
                     total_limiter.consume(nb).await;
-                    total += nb;
-                    total_s += nb;
-                    *carried += bytes.len();
+                    total = total.saturating_add(nb);
+                    total_s = total_s.saturating_add(nb);
+                    *carried = carried.saturating_add(bytes.len());
                     if !bytes.is_empty() {
                         send_timed(&mut **peer, bytes.into(), &COUNTERS).await?;
                     }
+                    last_recv_time = std::time::Instant::now();
                 } else {
                     break;
                 }
@@ -885,7 +940,7 @@ async fn relay(
             if speed > highest_s {
                 highest_s = speed;
             }
-            elapsed += n;
+            elapsed = elapsed.saturating_add(n);
             USAGE.write().await.insert(
                 id.clone(),
                 (elapsed as _, total as _, highest_s as _, speed as _),
@@ -893,7 +948,7 @@ async fn relay(
             total_s = 0;
             if elapsed > rates.after_ms.unwrap_or_else(|| DOWNGRADE_START_CHECK.load(Ordering::SeqCst))
                 && !downgrade
-                && total > elapsed * downgrade_threshold
+                && total > elapsed.saturating_mul(downgrade_threshold)
             {
                 downgrade = true;
                 log::info!(
@@ -1075,7 +1130,7 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<ReadBudget> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1145,13 +1200,23 @@ mod tests {
         fn paired(&mut self) {}
     }
 
+    #[test]
+    fn reject_nonfinite_and_overflowing_relay_limits() {
+        for bad in ["-1", "0", "NaN", "inf", "-inf", "1e100", "1e-100"] {
+            assert_eq!(scaled_limit(bad, 1_048_576.0), None);
+        }
+        assert_eq!(scaled_limit("0.5", 1_048_576.0), Some(524_288));
+        assert_eq!(start_delay(&usize::MAX.to_string()), None);
+        assert_eq!(start_delay("30"), Some(30_000));
+    }
+
     #[tokio::test]
     async fn probe_eof_releases_handshake_without_a_pair() {
-        let permits = Arc::new(Semaphore::new(1));
+        let permits = Quota::new(1, 1);
         let handshake = Handshake {
             control: Arc::new(RelayControl::new(false)),
             generation: 0,
-            permit: permits.clone().try_acquire_owned().unwrap(),
+            permit: permits.acquire("192.0.2.1".parse().unwrap()).unwrap(),
         };
         let (stream, remote) = tokio::io::duplex(64);
         let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
@@ -1245,6 +1310,94 @@ mod tests {
         assert_eq!(counters.waiting_pairs(), 0);
     }
 
+    #[tokio::test]
+    async fn supersession_interrupts_a_silent_unpaired_handshake() {
+        use hbb_common::futures_util::poll;
+
+        let permits = Quota::new(1, 1);
+        let control = Arc::new(RelayControl::new(true));
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        let addr: SocketAddr = "192.0.2.1:21117".parse().unwrap();
+        let handshake = Handshake {
+            control: control.clone(), generation: 0,
+            permit: permits.acquire(addr.ip()).unwrap(),
+        };
+        let stream = TestStream { data: None, stalled: false };
+        let waiting = make_pair_(stream, addr, "", handshake);
+        tokio::pin!(waiting);
+        assert!(poll!(&mut waiting).is_pending());
+        assert_eq!(permits.available_permits(), 0);
+        control.supersede();
+        timeout(1000, waiting).await.unwrap();
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn supersession_releases_all_listeners_and_waiters_before_the_last_pair_drains() {
+        let control = Arc::new(RelayControl::new(true));
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        assert_listener_drain(control.clone(), async { control.supersede() }).await;
+    }
+
+    pub(crate) async fn assert_listener_drain(
+        control: Arc<RelayControl>, trigger: impl std::future::Future<Output = ()>,
+    ) {
+        use hbb_common::futures_util::poll;
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let console = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [&tcp, &ws, &console].map(|socket| socket.local_addr().unwrap());
+        assert!(control.accepting_new_pairs());
+        let counters = Counters::new();
+        let mut peers = Mutex::new(Waiters::new(&counters));
+        assert!(peers.get_mut().insert("partial".into(), waiting(Instant::now(), "192.0.2.1:1")));
+        let first = counters.paired();
+        let last = counters.paired();
+        let accepting = control.clone();
+        let listeners = async move {
+            accept_connections(tcp, ws, Some(console), "", &accepting).await;
+            Ok(())
+        };
+        let shutdown = async {
+            io_loop(listeners, &control, &peers).await.unwrap();
+            counters.wait_for_drain().await;
+        };
+        tokio::pin!(shutdown);
+        assert!(poll!(&mut shutdown).is_pending());
+        trigger.await;
+        assert!(poll!(&mut shutdown).is_pending());
+        assert!(!control.accepting_new_pairs());
+        assert_eq!(counters.waiting_pairs(), 0);
+        assert_eq!(counters.active_pairs(), 2);
+        for address in addresses {
+            let _rebound = TcpListener::bind(address).await.unwrap();
+        }
+        drop(first);
+        assert!(poll!(&mut shutdown).is_pending());
+        drop(last);
+        timeout(1000, shutdown).await.unwrap();
+        assert_eq!(counters.active_pairs(), 0);
+        timeout(1000, counters.wait_for_drain()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn supersession_wakes_all_workers_and_late_subscribers_even_when_paused() {
+        use hbb_common::futures_util::poll;
+
+        let control = RelayControl::new(true);
+        let both = async { tokio::join!(control.superseded(), control.superseded()) };
+        tokio::pin!(both);
+        assert!(poll!(&mut both).is_pending());
+        control.pause();
+        assert!(poll!(&mut both).is_pending());
+        control.supersede();
+        timeout(1000, both).await.unwrap();
+        timeout(1000, control.superseded()).await.unwrap();
+        control.accept_new_pairs.store(true, Ordering::SeqCst);
+        assert!(!control.accepting_new_pairs());
+    }
+
     #[test]
     fn expiry_leaves_a_newer_waiter_alone() {
         let old = Instant::now();
@@ -1281,12 +1434,35 @@ mod tests {
     }
 
     #[test]
+    fn rotating_ipv6_interface_ids_does_not_bypass_handshake_or_waiting_limits() {
+        let now = Instant::now();
+        let counters = Counters::new();
+        let mut peers = Waiters::new(&counters);
+        let quota = Quota::new(MAX_HANDSHAKES, MAX_HANDSHAKES_PER_IP);
+        let mut permits = Vec::new();
+        for n in 1..=MAX_WAITING_PER_IP {
+            let addr = format!("[2001:db8:1:2::{n:x}]:1");
+            assert!(peers.insert(n.to_string(), waiting(now, &addr)));
+            let permit = quota.acquire(addr.parse::<SocketAddr>().unwrap().ip());
+            assert_eq!(permit.is_some(), n <= MAX_HANDSHAKES_PER_IP);
+            permits.push(permit);
+        }
+        assert_eq!(REQUEST_RELAY_TIMEOUT_MS, 10_000);
+        assert!(!peers.insert("other".into(), waiting(now, "[2001:db8:1:2::ff]:2")));
+        assert!(peers.take("1", now).is_some());
+        assert!(peers.insert("other".into(), waiting(now, "[2001:db8:1:2::ff]:2")));
+        drop(permits);
+        assert_eq!(quota.available_permits(), MAX_HANDSHAKES);
+    }
+
+    #[test]
     fn waiting_limit_also_applies_across_addresses() {
         let now = Instant::now();
         let counters = Counters::new();
         let mut peers = Waiters::new(&counters);
         for n in 0..MAX_WAITING {
-            let addr = format!("[2001:db8::{n:x}]:1");
+            // Use different /64s to exercise the independent global limit.
+            let addr = format!("[2001:db8:{n:x}::1]:1");
             assert!(peers.insert(n.to_string(), waiting(now, &addr)));
         }
         assert!(!peers.insert("extra".into(), waiting(now, "192.0.2.1:1")));

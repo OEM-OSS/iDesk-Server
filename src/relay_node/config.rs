@@ -83,14 +83,28 @@ pub(super) fn read_private(path: &Path, limit: u64) -> ResultType<Vec<u8>> {
 fn read_node_file(path: &Path, limit: u64, role: FileRole) -> ResultType<Vec<u8>> {
     #[cfg(not(unix))]
     let _ = role;
+    #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         bail!("Expected a regular node file");
     }
-    let file = fs::File::open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use hbb_common::libc::{O_NOFOLLOW, O_NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject symlinks at open, and don't block on a FIFO before fstat.
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("Expected a regular node file");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = file.metadata()?.permissions().mode() & 0o7777;
+        let mode = metadata.permissions().mode() & 0o7777;
         match role {
             FileRole::Token if !matches!(mode, 0o400 | 0o600) => bail!("Node token must have mode 0400 or 0600"),
             FileRole::State if mode != 0o600 => bail!("Node state files must have mode 0600"),
@@ -256,6 +270,25 @@ mod tests {
             assert!(validate_url(url).is_err(), "{url}");
         }
         assert_eq!(validate_url("https://A.example/prefix///").unwrap(), "https://a.example/prefix");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_files_reject_links_and_non_regular_descriptors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        let link = dir.path().join("link");
+        fs::write(&regular, b"node").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&regular, &link).unwrap();
+        for role in [FileRole::Token, FileRole::State] {
+            assert_eq!(read_node_file(&regular, 4, role).unwrap(), b"node");
+            assert!(read_node_file(&regular, 3, role).is_err());
+            assert!(read_node_file(&link, 4, role).is_err());
+            assert_eq!(read_node_file(dir.path(), 4, role).unwrap_err().to_string(),
+                "Expected a regular node file");
+        }
     }
 
     #[cfg(unix)]

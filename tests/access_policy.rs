@@ -77,7 +77,8 @@ struct Console {
 type Shared = Arc<Mutex<Console>>;
 
 fn authorized(headers: &HeaderMap) -> bool {
-    headers.get("authorization").and_then(|v| v.to_str().ok())
+    headers.get("accept").and_then(|v| v.to_str().ok()) == Some("application/json")
+        && headers.get("authorization").and_then(|v| v.to_str().ok())
         == Some(&format!("Bearer {SECRET}"))
         && headers.get("user-agent").and_then(|v| v.to_str().ok())
             == Some(concat!("idesk-server/", env!("CARGO_PKG_VERSION")))
@@ -357,11 +358,18 @@ async fn request_relay(port: i32, target: &str, token: &str) -> Conn {
 }
 
 async fn request_relay_at(port: i32, target: &str, token: &str, address: &str) -> Conn {
+    request_relay_with_key(port, target, token, address, "").await
+}
+
+async fn request_relay_with_key(
+    port: i32, target: &str, token: &str, address: &str, key: &str,
+) -> Conn {
     let mut conn = connect(port).await;
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
         id: target.to_owned(),
         uuid: "5c8a1d9e-relay-test".to_owned(),
+        licence_key: key.to_owned(),
         token: token.to_owned(),
         relay_server: address.to_owned(),
         ..Default::default()
@@ -452,6 +460,44 @@ async fn console_aliases_respect_the_priority_of_each_source() {
         .env("IDESK_SERVER_SECRET", "inherited");
     let (_hbbs, _) = launch_hbbs(cmd);
     wait_policy(PORT_CONFIG, "mode=approved").await;
+}
+
+#[test]
+fn hbbs_preflight_checks_the_effective_listeners_without_starting_them() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bind, port, valid) in [
+        ("::1", "3", true), ("127.0.0.1", "65533", true),
+        ("localhost", "21116", false), ("", "2", false),
+        ("", "65534", false), ("", "not-a-number", false),
+    ] {
+        std::fs::write(dir.path().join(".env"), format!("BIND={bind}\nPORT={port}\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_idesk-utils"))
+            .current_dir(dir.path()).env_clear().args(["check-config", "hbbs"])
+            .env("BIND", "0.0.0.0").env("PORT", "21116").output().unwrap();
+        assert_eq!(out.status.success(), valid, "{bind} {port}");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn managed_server_and_node_roles_cannot_be_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = env!("CARGO_BIN_EXE_idesk-utils");
+    for (program, args) in [
+        (check, &["check-config"][..]),
+        (check, &["check-config", "hbbs"][..]),
+        (check, &["check-config", "hbbr"][..]),
+        (env!("CARGO_BIN_EXE_idesk-hbbr"), &["-p", "0"][..]),
+        (env!("CARGO_BIN_EXE_idesk-hbbs"), &["-p", "0"][..]),
+    ] {
+        let out = Command::new(program).current_dir(dir.path()).env_clear()
+            .env("IDESK_MANAGED_SERVER", "1").env("IDESK_NODE_UID", "node1")
+            .env("IDESK_CONSOLE_URL", "http://127.0.0.1:8080")
+            .env("IDESK_SERVER_SECRET", SECRET).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("IDESK_NODE_"), "{program} {args:?}");
+        assert!(!err.contains(SECRET));
+    }
 }
 
 #[test]
@@ -599,6 +645,10 @@ async fn cold_start_is_open_by_default_when_the_console_is_down() {
     let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_COLD, Some(&url));
     wait_policy(PORT_COLD, "every device allowed").await;
     let target = Peer::register(PORT_COLD, "cold-target").await;
+    for token in ["", "unrecognized"] {
+        let mut denied = request_relay(PORT_COLD, &target.id, token).await;
+        assert_relay_refused(&mut denied, NO_RELAY).await;
+    }
     let mut conn = punch(PORT_COLD, &key, &target.id, "").await;
     assert_forwarded(&mut conn, &target).await;
 }
@@ -742,6 +792,9 @@ async fn unapproved_target_is_refused() {
 
     let mut conn = punch(PORT_TARGET, &key, &stranger.id, "").await;
     assert_refused(&mut conn, DENY_TARGET, punch_hole_response::Failure::ID_NOT_EXIST).await;
+    // A denied target must produce the same refusal even without a peer record.
+    let mut conn = punch(PORT_TARGET, &key, "tgt-absent", "").await;
+    assert_refused(&mut conn, DENY_TARGET, punch_hole_response::Failure::ID_NOT_EXIST).await;
     let mut conn = request_relay(PORT_TARGET, &stranger.id, "").await;
     assert_relay_refused(&mut conn, DENY_TARGET).await;
     assert!(stranger.forwarded(300).await.is_none());
@@ -768,6 +821,12 @@ async fn incoming_only_device_receives_but_cannot_start() {
     assert_relay_refused(&mut conn, DENY_INCOMING_ONLY).await;
 
     // desk -> kiosk works.
+    for token in ["cdw1.invalid", "cdw2.invalid"] {
+        let mut refused = punch(PORT_INCOMING, &key, &kiosk.id, token).await;
+        assert_refused(&mut refused, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+        let mut refused = request_relay(PORT_INCOMING, &kiosk.id, token).await;
+        assert_relay_refused(&mut refused, DENY_UNAPPROVED).await;
+    }
     let mut conn = punch(PORT_INCOMING, &key, &kiosk.id, "").await;
     assert_forwarded(&mut conn, &kiosk).await;
 }
@@ -795,12 +854,12 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
 
-    let mut conn = punch(PORT_TOKEN, &key, &target.id, "token-of-approved").await;
-    assert_forwarded(&mut conn, &target).await;
-
+    // Test console credentials before any successful punch could grant a fallback.
     // Relay admission needs the original credential, but the target must never receive it.
     let mut denied = request_relay(PORT_TOKEN, &target.id, "token-of-pending").await;
     assert_relay_refused(&mut denied, DENY_UNAPPROVED).await;
+    let mut wrong = request_relay_with_key(PORT_TOKEN, &target.id, "token-of-approved", "", "wrong").await;
+    assert_relay_refused(&mut wrong, NO_RELAY).await;
     for token in ["token-of-approved".to_owned(), ticket(600)] {
         let _conn = request_relay(PORT_TOKEN, &target.id, &token).await;
         let forwarded = target.forwarded(3000).await.expect("relay request");
@@ -811,6 +870,9 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
         assert_eq!(relay.controlled_context.conn_audit_ref, "cd1/relay");
     }
 
+    let mut conn = punch(PORT_TOKEN, &key, &target.id, "token-of-approved").await;
+    assert_forwarded(&mut conn, &target).await;
+
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(600)).await;
     assert_forwarded(&mut conn, &target).await;
     let mut conn = punch(PORT_TOKEN, &key, &target.id, &ticket(-5)).await;
@@ -818,6 +880,10 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
 
     // The token decides even when the IP match would let it through.
     let _approved = Peer::register(PORT_TOKEN, "tok-approved").await;
+    for token in ["unknown-token", "cdw1.invalid", "cdw2.invalid"] {
+        let mut refused = punch(PORT_TOKEN, &key, &target.id, token).await;
+        assert_refused(&mut refused, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    }
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "token-of-pending").await;
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "").await;
@@ -1065,9 +1131,16 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
         dir.path(), port, Some(&url), &[("MASK", "127.0.0.0/8"), ("LOCAL_IP", "127.0.0.9")],
     );
     wait_for_relays(port, &format!("{addr_b}\n{addr_c}")).await;
-    let mut offline = request_relay_at(port, "absent-target", "", &addr_b).await;
+    let mut unauthenticated = request_relay_at(port, "absent-target", "", &addr_b).await;
+    assert_relay_refused(&mut unauthenticated, NO_RELAY).await;
+    let mut offline = request_relay_with_key(port, "absent-target", "", &addr_b, &key).await;
     assert_relay_refused(&mut offline, "Remote desktop is offline").await;
     let target = Peer::register(port, "pool-target").await;
+    for (token, supplied) in [("", ""), ("", "wrong"), ("unknown", "")] {
+        let mut denied = request_relay_with_key(port, &target.id, token, &addr_b, supplied).await;
+        assert_relay_refused(&mut denied, NO_RELAY).await;
+    }
+    assert!(target.forwarded(300).await.is_none());
     for address in [&addr_b, &addr_c, &addr_b] {
         assert_forced_relay(port, &key, &target, address).await;
     }

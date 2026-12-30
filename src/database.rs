@@ -66,11 +66,15 @@ pub struct Peer {
     pub status: Option<i64>,
 }
 
+fn database_connections(value: &str) -> usize {
+    value.parse::<usize>().unwrap_or(1).max(1)
+}
+
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {
-        let n: usize = crate::common::get_arg_or("MAX_DATABASE_CONNECTIONS", "1".to_owned())
-            .parse()
-            .unwrap_or(1);
+        let n = database_connections(&crate::common::get_arg_or(
+            "MAX_DATABASE_CONNECTIONS", "1".to_owned(),
+        ));
         log::debug!("MAX_DATABASE_CONNECTIONS={}", n);
         let pool = Pool::new(
             DbPool {
@@ -241,6 +245,13 @@ mod upgrade_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn database_pool_never_has_zero_slots() {
+        assert_eq!(super::database_connections("0"), 1);
+        assert_eq!(super::database_connections("bad"), 1);
+        assert_eq!(super::database_connections("4"), 4);
+    }
+
     use hbb_common::tokio;
     #[test]
     fn test_insert() {

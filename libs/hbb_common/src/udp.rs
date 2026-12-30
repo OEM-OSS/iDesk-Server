@@ -45,6 +45,46 @@ fn new_socket(addr: SocketAddr, reuse: bool, buf_size: usize) -> Result<Socket, 
     Ok(socket)
 }
 
+// Unconnected UDP servers must not treat a delayed ICMP port-unreachable
+// from one peer as a failure of the shared socket.
+#[cfg(windows)]
+fn disable_udp_connreset(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::{ffi::c_void, os::windows::io::AsRawSocket, ptr::null_mut};
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            socket: usize, code: u32, input: *mut c_void, input_len: u32,
+            output: *mut c_void, output_len: u32, returned: *mut u32,
+            overlapped: *mut c_void, completion: *mut c_void,
+        ) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
+    let mut enabled = 0_i32;
+    let mut returned = 0;
+    // Synchronous WSAIoctl with a Win32 BOOL input and no output buffer.
+    // Both stack values and the borrowed socket outlive the call.
+    let result = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize, SIO_UDP_CONNRESET,
+            (&mut enabled as *mut i32).cast(), std::mem::size_of::<i32>() as u32,
+            null_mut(), 0, &mut returned, null_mut(), null_mut(),
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_datagram_socket_can_disable_icmp_resets() {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    disable_udp_connreset(&socket).unwrap();
+}
+
 impl FramedSocket {
     pub async fn new<T: ToSocketAddrs>(addr: T) -> ResultType<Self> {
         Self::new_reuse(addr, false, 0).await
@@ -59,8 +99,13 @@ impl FramedSocket {
             .await?
             .next()
             .context("could not resolve to any address")?;
+        let socket = new_socket(addr, reuse, buf_size)?.into_udp_socket();
+        #[cfg(windows)]
+        if let Err(err) = disable_udp_connreset(&socket) {
+            log::warn!("Could not disable UDP connection resets: {err}");
+        }
         Ok(Self::Direct(UdpFramed::new(
-            UdpSocket::from_std(new_socket(addr, reuse, buf_size)?.into_udp_socket())?,
+            UdpSocket::from_std(socket)?,
             BytesCodec::new(),
         )))
     }

@@ -16,6 +16,7 @@ mod node_config;
 
 fn check_config(args: &[String]) -> ResultType<()> {
     let managed = matches!(env::var("IDESK_MANAGED_SERVER").as_deref(), Ok("1"));
+    common::check_server_mode()?;
     let node = match args {
         [] => !managed && common::node_configured(),
         [role] if role == "hbbs" => false,
@@ -24,18 +25,21 @@ fn check_config(args: &[String]) -> ResultType<()> {
     };
     if node {
         node_config::Settings::from_env()?;
-        common::parse_bind_address(&common::get_arg("BIND"))?;
         if let Some(port) = common::get_arg_opt("PORT") {
             if !(1..=65532).contains(&port.parse::<i32>()?) {
                 bail!("Shared PORT must be in 1..=65532 for the relay");
             }
         }
-        return Ok(());
+    } else {
+        common::load_config(None)?;
+        let port = common::get_arg_or("PORT", hbb_common::config::RENDEZVOUS_PORT.to_string());
+        common::validate_port(port.parse::<i32>()?, 3)?;
+        if managed {
+            common::check_key_override(Some("_"))?;
+        }
     }
-    common::load_config(None)?;
-    if managed {
-        common::check_key_override(Some("_"))?;
-    }
+    common::parse_bind_address(&common::get_arg("BIND"))?;
+    common::parse_trusted_proxies(&common::get_arg("TRUSTED-PROXIES"))?;
     Ok(())
 }
 
