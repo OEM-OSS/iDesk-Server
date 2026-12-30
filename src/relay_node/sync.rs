@@ -10,6 +10,7 @@ use reqwest::{header, Client, RequestBuilder, Response, StatusCode};
 use std::{sync::Arc, time::Duration};
 
 pub(crate) const MAX_BACKOFF: u64 = 300;
+const REGISTRATION_REVISION: &str = "X-IDesk-Registration-Revision";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
@@ -175,10 +176,10 @@ impl Sync {
                 arch => arch,
             };
             self.client.post(format!("{url}/api/relay-node/register"))
-                .header("X-IDesk-Boot-Id", node.boot_id.as_str())
                 .header("X-IDesk-Heartbeat-Capability", "1")
                 .header("X-IDesk-Session-Boot-Capability", "1")
                 .json(&serde_json::json!({
+                    "registration_protocol": 1,
                     "node_uid": node.settings.uid,
                     "instance_uid": node.instance,
                     "version": crate::version::VERSION,
@@ -196,8 +197,39 @@ impl Sync {
         }
         let request = request.bearer_auth(&node.settings.token)
             .header(header::ACCEPT, "application/json")
+            .header("X-IDesk-Boot-Id", node.boot_id.as_str())
             .header("X-IDesk-Instance", node.instance.as_str());
         Some((request, state.denied_generation))
+    }
+
+    fn check_registration(&self, generation: u64) -> Result<(), Failure> {
+        let mut state = self.node.state();
+        Self::check_generation(&state, generation)?;
+        let writer = Writer::acquire(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
+        self.node.verify_observation(&mut state, &writer, true)?;
+        Ok(())
+    }
+
+    async fn register(&self, request: RequestBuilder, generation: u64) -> Result<Response, Failure> {
+        self.check_registration(generation)?;
+        // Older consoles accept the first POST. A supporting console only reads
+        // its revision, so a late probe can never replace a newer registration.
+        let probe = request.try_clone().ok_or(Failure::Invalid)?;
+        let response = probe.send().await.map_err(|_| Failure::Unavailable)?;
+        if response.status() != StatusCode::PRECONDITION_REQUIRED {
+            return Ok(response);
+        }
+        let revision = response.headers().get(REGISTRATION_REVISION)
+            .and_then(|v| v.to_str().ok()).ok_or(Failure::Invalid)?;
+        if revision != "0" && super::config::checked_uid(revision).is_err() {
+            return Err(Failure::Invalid);
+        }
+        let commit = request.header(REGISTRATION_REVISION, revision);
+        drop(response);
+        self.check_registration(generation)?;
+        // A stale commit (412) takes the usual backoff and a fresh probe.
+        // Never replay a commit with a newer revision in this exchange.
+        commit.send().await.map_err(|_| Failure::Unavailable)
     }
 
     async fn poll(&mut self) -> Result<bool, Failure> {
@@ -211,17 +243,13 @@ impl Sync {
         let was_registered = self.registered;
         // Only the registration guard spans the HTTP exchange and install.
         // GET and revocation can still use the short-lived state and writer locks.
-        let _registration = if !was_registered {
-            let guard = lock_registration(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
-            let mut state = self.node.state();
-            Self::check_generation(&state, generation)?;
-            let writer = Writer::acquire(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
-            self.node.verify_observation(&mut state, &writer, true)?;
-            Some(guard)
+        let _registration;
+        let response = if was_registered {
+            request.send().await.map_err(|_| Failure::Unavailable)?
         } else {
-            None
+            _registration = lock_registration(&self.node.settings.dir).map_err(|_| Failure::Storage)?;
+            self.register(request, generation).await?
         };
-        let response = request.send().await.map_err(|_| Failure::Unavailable)?;
         let supported = response.headers().get("X-IDesk-Heartbeat").is_some_and(|v| v == "1");
         match response.status() {
             StatusCode::OK => {
@@ -252,9 +280,15 @@ impl Sync {
                 }
             }
             StatusCode::CONFLICT => {
-                // Keep existing streams alive. A cached identity must not
-                // admit new pairs until registration succeeds again.
-                self.node.deny();
+                if was_registered && response.headers().get("X-IDesk-Boot-Superseded")
+                    .is_some_and(|value| value == "1")
+                {
+                    // The replacement POST may still be installing its snapshot.
+                    // Drain this boot without recording a revocation on its volume.
+                    self.node.supersede_locked(&mut self.node.state());
+                } else {
+                    self.node.deny();
+                }
                 Err(Failure::Identity)
             }
             StatusCode::UNPROCESSABLE_ENTITY => {
@@ -601,6 +635,7 @@ mod tests {
         sync: &mut Sync, listener: &tokio::net::TcpListener, version: u64, status: &str, body: &str,
     ) -> Result<bool, Failure> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let boot = sync.node.boot_id.clone();
         let serve = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -609,6 +644,8 @@ mod tests {
                 assert!(socket.read_line(&mut headers).await.unwrap() > 0);
             }
             assert!(headers.starts_with("GET /api/relay-node/config "));
+            assert!(headers.lines().filter_map(|line| line.split_once(':'))
+                .any(|(name, value)| name.eq_ignore_ascii_case("X-IDesk-Boot-Id") && value.trim() == boot.as_str()));
             let etag = format!("if-none-match: \"node-{version}\"");
             assert!(headers.to_ascii_lowercase().contains(etag.as_str()));
             let response = format!(
@@ -638,41 +675,98 @@ mod tests {
         Node::prepare(settings, None, 21117, "", Arc::new(RelayControl::new(true))).unwrap()
     }
 
+    async fn read_registration(
+        node: &Node, listener: &tokio::net::TcpListener, revision: Option<&str>,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert!(socket.read_line(&mut headers).await.unwrap() > 0);
+        }
+        assert!(headers.starts_with("POST /api/relay-node/register "));
+        let header = |name: &str| headers.lines().filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+        assert_eq!(header("X-IDesk-Boot-Id").unwrap(), node.boot_id);
+        assert_eq!(header("X-IDesk-Heartbeat-Capability").unwrap(), "1");
+        assert_eq!(header("Authorization").unwrap(), format!("Bearer {}", node.settings.token));
+        assert_eq!(header(REGISTRATION_REVISION), revision);
+        let mut body = vec![0; header("Content-Length").unwrap().parse::<usize>().unwrap()];
+        socket.read_exact(&mut body).await.unwrap();
+        let registration: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(registration["node_uid"], node.settings.uid);
+        assert_eq!(registration["instance_uid"], node.instance);
+        assert_eq!(registration["registration_protocol"], 1);
+        socket.into_inner()
+    }
+
     // Run the real POST preflight, HTTP exchange and installation, with a
     // deterministic window between the two ownership checks.
     async fn register_over_http(
         sync: &mut Sync, listener: &tokio::net::TcpListener, during: impl std::future::Future<Output = ()>,
     ) -> Result<bool, Failure> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let node = sync.node.clone();
         let serve = async {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(socket.read_line(&mut headers).await.unwrap() > 0);
-            }
-            assert!(headers.starts_with("POST /api/relay-node/register "));
-            let header = |name: &str| headers.lines().filter_map(|line| line.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case(name)).unwrap().1.trim();
-            assert_eq!(header("X-IDesk-Boot-Id"), node.boot_id);
-            assert_eq!(header("X-IDesk-Heartbeat-Capability"), "1");
-            assert_eq!(header("Authorization"), format!("Bearer {}", node.settings.token));
-            let mut body = vec![0; header("Content-Length").parse::<usize>().unwrap()];
-            socket.read_exact(&mut body).await.unwrap();
-            let registration: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(registration["node_uid"], node.settings.uid);
-            assert_eq!(registration["instance_uid"], node.instance);
+            let mut socket = read_registration(&node, listener, None).await;
             during.await;
             let config = serde_json::to_string(&initial_config(&node)).unwrap();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nX-IDesk-Heartbeat: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{config}",
                 config.len(),
             );
-            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
         };
         let exchange = async { tokio::join!(sync.poll(), serve).0 };
         tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn conditional_registration_holds_the_volume_and_reprobes_after_a_stale_commit() {
+        use tokio::io::AsyncWriteExt;
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = local_node(&temp, &listener);
+        let mut sync = Sync::new(node.clone()).unwrap();
+        let next = uuid::Uuid::new_v4().to_string();
+        for revision in ["0", next.as_str()] {
+            let serve = async {
+                let mut probe = read_registration(&node, &listener, None).await;
+                assert!(lock_registration(&node.settings.dir).is_err());
+                drop(Writer::acquire(&node.settings.dir).unwrap());
+                let challenge = format!(
+                    "HTTP/1.1 428 Precondition Required\r\n{REGISTRATION_REVISION}: {revision}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                probe.write_all(challenge.as_bytes()).await.unwrap();
+                let mut commit = read_registration(&node, &listener, Some(revision)).await;
+                assert!(lock_registration(&node.settings.dir).is_err());
+                drop(Writer::acquire(&node.settings.dir).unwrap());
+                let (status, body) = if revision == "0" {
+                    ("412 Precondition Failed", String::new())
+                } else {
+                    ("200 OK", serde_json::to_string(&initial_config(&node)).unwrap())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nX-IDesk-Heartbeat: 1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len(),
+                );
+                commit.write_all(response.as_bytes()).await.unwrap();
+            };
+            let exchange = async { tokio::join!(sync.poll(), serve).0 };
+            let result = tokio::time::timeout(Duration::from_secs(5), exchange).await.unwrap();
+            drop(lock_registration(&node.settings.dir).unwrap());
+            if revision == "0" {
+                assert!(matches!(result, Err(Failure::Unavailable)));
+                assert!(!sync.registered && !node.superseded());
+                assert!(node.state().saved.is_none());
+                assert_eq!(node.state().denied_generation, 0);
+            } else {
+                assert!(!result.unwrap());
+                assert!(sync.registered && node.control.accepting_new_pairs());
+                assert!(node.heartbeat_context().is_some());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1083,6 +1177,52 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), before);
             assert!(new.control.accepting_new_pairs());
         }
+    }
+
+    #[tokio::test]
+    async fn superseded_get_drains_without_revoking_the_snapshot_during_registration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let old = local_node(&temp, &listener);
+        old.install_registration(initial_config(&old), 0).unwrap();
+        let mut sync = Sync::new(old.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let new = prepare(restart(&old, &old.settings.token));
+        let path = old.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+
+        // Web has accepted the new boot, but the POST response is still in flight.
+        let mut replacement = Sync::new(new.clone()).unwrap();
+        register_over_http(&mut replacement, &listener, async {
+            let status = "409 Conflict\r\nX-IDesk-Boot-Superseded: 1";
+            let err = poll_get(&mut sync, &listener, status).await.unwrap_err();
+            assert!(old.superseded());
+            assert!(!old.control.accepting_new_pairs());
+            assert!(old.heartbeat_context().is_none());
+            assert!(old.report_generation().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            sync.retry(err).await;
+            assert!(sync.request().is_none());
+        }).await.unwrap();
+        assert!(new.control.accepting_new_pairs());
+        let saved = Snapshot::load(&new.settings, &new.instance).unwrap().unwrap();
+        assert!(!saved.revoked);
+        assert_eq!(serde_json::to_value(&saved).unwrap()["boot_id"], new.boot_id);
+    }
+
+    #[tokio::test]
+    async fn unmarked_config_conflict_still_requires_registration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let node = local_node(&temp, &listener);
+        node.install_registration(initial_config(&node), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        assert!(matches!(poll_get(&mut sync, &listener, "409 Conflict").await, Err(Failure::Identity)));
+        assert!(!node.superseded());
+        assert!(!node.control.accepting_new_pairs());
+        assert!(Snapshot::load(&node.settings, &node.instance).unwrap().unwrap().revoked);
+        assert_eq!(sync.request().unwrap().0.build().unwrap().method(), reqwest::Method::POST);
     }
 
     #[tokio::test]
