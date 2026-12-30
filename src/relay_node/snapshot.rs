@@ -81,6 +81,10 @@ pub(super) struct Snapshot {
     schema: u32,
     node_uid: String,
     instance_uid: String,
+    // Compare boots even when registration left the configuration unchanged.
+    // Pre-existing schema-1 snapshots have no boot marker. It is not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
     node_url: String,
     token_binding: String,
     pub key_fingerprint: String,
@@ -90,12 +94,13 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(settings: &Settings, instance: &str, config: Config) -> ResultType<Self> {
+    pub fn new(settings: &Settings, instance: &str, boot_id: &str, config: Config) -> ResultType<Self> {
         config.validate(&settings.uid)?;
         Ok(Self {
             schema: 1,
             node_uid: settings.uid.clone(),
             instance_uid: instance.to_owned(),
+            boot_id: Some(boot_id.to_owned()),
             node_url: settings.url.clone(),
             token_binding: binding(settings, instance),
             key_fingerprint: fingerprint(&config.public_key)?,
@@ -139,6 +144,9 @@ impl Snapshot {
 
     fn decode(settings: &Settings, instance: &str, data: &[u8]) -> ResultType<Self> {
         let saved: Self = serde_json::from_slice(data)?;
+        if let Some(boot) = &saved.boot_id {
+            uuid::Uuid::parse_str(boot)?;
+        }
         if saved.schema != 1 || saved.node_uid != settings.uid
             || saved.node_url != settings.url || saved.instance_uid != instance
             || saved.config_version != saved.config.config_version
@@ -247,6 +255,8 @@ mod tests {
     use crate::{relay_node::Node, relay_server::RelayControl};
     use std::sync::Arc;
 
+    const TEST_BOOT: &str = "00000000-0000-0000-0000-000000000001";
+
     #[test]
     fn interrupted_registration_reuses_identity_and_never_overwrites_damage() {
         let temp = tempfile::tempdir().unwrap();
@@ -299,7 +309,7 @@ mod tests {
             "limits": {"single":128, "total":1024, "slowDown":true,
                        "slowAfter":30, "slowAbove":66, "slowTo":32}
         })).unwrap();
-        let snapshot = Snapshot::new(&settings, &instance, cfg).unwrap();
+        let snapshot = Snapshot::new(&settings, &instance, TEST_BOOT, cfg).unwrap();
         snapshot.save(&settings.dir).unwrap();
         (settings, instance, snapshot)
     }
@@ -348,7 +358,7 @@ mod tests {
             };
             let mut cfg = saved.config;
             cfg.config_version += 1;
-            Snapshot::new(&replacement, &uid, cfg).unwrap().save(&replacement.dir).unwrap();
+            Snapshot::new(&replacement, &uid, TEST_BOOT, cfg).unwrap().save(&replacement.dir).unwrap();
             let path = replacement.dir.join(SNAPSHOT);
             let before = fs::read(&path).unwrap();
 
@@ -379,7 +389,7 @@ mod tests {
             } else {
                 next.config_version += 1;
             }
-            Snapshot::new(&node.settings, &instance, next).unwrap().save(&node.settings.dir).unwrap();
+            Snapshot::new(&node.settings, &instance, TEST_BOOT, next).unwrap().save(&node.settings.dir).unwrap();
             let path = node.settings.dir.join(SNAPSHOT);
             let before = fs::read(&path).unwrap();
             node.deny();

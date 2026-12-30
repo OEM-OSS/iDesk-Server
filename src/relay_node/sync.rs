@@ -373,18 +373,24 @@ impl Node {
     }
 
     fn install_config(&self, config: Config, generation: u64, registration: bool) -> Result<(), Failure> {
-        let next = Snapshot::new(&self.settings, &self.instance, config)
+        let next = Snapshot::new(&self.settings, &self.instance, &self.boot_id, config)
             .map_err(|_| Failure::Invalid)?;
+        // POST already holds the registration guard. A GET must not publish
+        // between that preflight and installation, even for the same token.
+        // Take it only for installation, before the state and writer locks.
+        let guard = (!registration).then(|| lock_registration(&self.settings.dir));
         let mut state = self.state();
         Sync::check_generation(&state, generation)?;
-        // Check the volume before classifying a new key as a remote identity
-        // error. Both the response and the disk may belong to a newer boot.
-        let writer = Writer::acquire(&self.settings.dir).map_err(|_| {
+        let storage_failure = |_| {
             if !next.config.enabled {
                 self.control.pause();
             }
             Failure::Storage
-        })?;
+        };
+        let _get_guard = guard.transpose().map_err(storage_failure)?;
+        // Check the volume before classifying a new key as a remote identity
+        // error. Both the response and the disk may belong to a newer boot.
+        let writer = Writer::acquire(&self.settings.dir).map_err(storage_failure)?;
         let disk = self.verify_observation(&mut state, &writer, registration)?;
         // An unchanged previous token's snapshot is a comparison baseline
         // only. A GET cannot authorize its adoption.
@@ -431,7 +437,8 @@ impl Node {
         }) {
             return Err(self.ownership_conflict(&mut state));
         }
-        if state.saved.as_ref().is_some_and(|current| !current.revoked && current.config == next.config) {
+        // A new boot must publish its ownership even for the same version.
+        if state.saved.as_ref() == Some(&next) {
             return Ok(());
         }
         if writer.save(&next).is_err() {
@@ -517,7 +524,7 @@ mod tests {
         let mut cfg = initial_config(&node);
         // Leave the first snapshot just under the writer's size limit. The
         // next valid configuration then fails inside save(), after locking.
-        let initial = Snapshot::new(&node.settings, &node.instance, cfg.clone()).unwrap();
+        let initial = Snapshot::new(&node.settings, &node.instance, &node.boot_id, cfg.clone()).unwrap();
         let extra = MAX_BODY - serde_json::to_vec(&initial).unwrap().len() - 8;
         Arc::get_mut(&mut node).unwrap().settings.url.push_str(&"a".repeat(extra));
         node.install(cfg.clone(), 0).unwrap();
@@ -587,6 +594,12 @@ mod tests {
     async fn poll_get(
         sync: &mut Sync, listener: &tokio::net::TcpListener, status: &str,
     ) -> Result<bool, Failure> {
+        poll_get_response(sync, listener, 3, status, "").await
+    }
+
+    async fn poll_get_response(
+        sync: &mut Sync, listener: &tokio::net::TcpListener, version: u64, status: &str, body: &str,
+    ) -> Result<bool, Failure> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let serve = async {
             let (socket, _) = listener.accept().await.unwrap();
@@ -596,9 +609,10 @@ mod tests {
                 assert!(socket.read_line(&mut headers).await.unwrap() > 0);
             }
             assert!(headers.starts_with("GET /api/relay-node/config "));
-            assert!(headers.to_ascii_lowercase().contains("if-none-match: \"node-3\""));
+            let etag = format!("if-none-match: \"node-{version}\"");
+            assert!(headers.to_ascii_lowercase().contains(etag.as_str()));
             let response = format!(
-                "HTTP/1.1 {status}\r\nConnection: close\r\nX-IDesk-Heartbeat: 1\r\n\r\n"
+                "HTTP/1.1 {status}\r\nConnection: close\r\nX-IDesk-Heartbeat: 1\r\n\r\n{body}"
             );
             socket.get_mut().write_all(response.as_bytes()).await.unwrap();
         };
@@ -674,7 +688,7 @@ mod tests {
                 "url" => {
                     let mut original = restart(&old, &old.settings.token);
                     original.url = "https://previous.example".into();
-                    Snapshot::new(&original, &old.instance, initial_config(&old)).unwrap()
+                    Snapshot::new(&original, &old.instance, &old.boot_id, initial_config(&old)).unwrap()
                         .save(&settings.dir).unwrap();
                 }
                 "uid" => settings.uid = uuid::Uuid::from_u128(2).to_string(),
@@ -796,6 +810,116 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), saved);
         assert!(first.control.accepting_new_pairs() && first.heartbeat_context().is_some());
         assert_eq!(first.report_generation(), Some(generation));
+    }
+
+    #[tokio::test]
+    async fn old_get_cannot_publish_while_replacement_post_is_in_flight() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = local_node(&temp, &listener);
+        let next = initial_config(&old);
+        let mut prior = next.clone();
+        prior.config_version -= 1;
+        old.install_registration(prior.clone(), 0).unwrap();
+        let mut previous = Sync::new(old.clone()).unwrap();
+        previous.confirm(false, 0, true).unwrap();
+        let new = prepare(restart(&old, &old.settings.token));
+        let mut replacement = Sync::new(new.clone()).unwrap();
+        let path = old.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        let body = serde_json::to_string(&next).unwrap();
+
+        register_over_http(&mut replacement, &listener, async {
+            // The console has received the POST, but the registering process
+            // cannot install its response until the old GET has returned.
+            let result = poll_get_response(&mut previous, &listener, 2, "200 OK", &body).await;
+            assert!(matches!(result, Err(Failure::Storage)));
+            assert!(previous.registered && !old.superseded());
+            assert_eq!(old.state().saved.as_ref().unwrap().config, prior);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }).await.unwrap();
+        let installed = std::fs::read(&path).unwrap();
+        assert_eq!(Snapshot::load(&new.settings, &new.instance).unwrap().unwrap().config, next);
+        assert!(matches!(poll_get_response(&mut previous, &listener, 2, "200 OK", &body).await,
+            Err(Failure::OwnershipConflict)));
+        assert!(old.superseded() && previous.request().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), installed);
+        assert!(poll_get(&mut replacement, &listener, "304 Not Modified").await.unwrap());
+        assert!(new.control.accepting_new_pairs() && new.heartbeat_context().is_some());
+    }
+
+    #[tokio::test]
+    async fn same_version_handoff_fences_a_late_get_before_the_old_heartbeat() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = local_node(&temp, &listener);
+        let mut cfg = initial_config(&old);
+        old.install_registration(cfg.clone(), 0).unwrap();
+        let mut previous = Sync::new(old.clone()).unwrap();
+        previous.confirm(false, 0, true).unwrap();
+        let new = prepare(restart(&old, &old.settings.token));
+        let mut replacement = Sync::new(new.clone()).unwrap();
+        register_over_http(&mut replacement, &listener, async {}).await.unwrap();
+        let path = new.settings.dir.join("node_snapshot.json");
+        let installed = std::fs::read(&path).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&installed).unwrap()["boot_id"], new.boot_id);
+        cfg.config_version += 1;
+        let body = serde_json::to_string(&cfg).unwrap();
+        assert!(matches!(poll_get_response(&mut previous, &listener, 3, "200 OK", &body).await,
+            Err(Failure::OwnershipConflict)));
+        old.deny();
+        assert!(old.superseded() && previous.request().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), installed);
+        assert!(poll_get_response(&mut replacement, &listener, 3, "200 OK", &body).await.unwrap());
+        assert_eq!(Snapshot::load(&new.settings, &new.instance).unwrap().unwrap().config, cfg);
+        assert!(new.control.accepting_new_pairs() && new.heartbeat_context().is_some());
+    }
+
+    #[tokio::test]
+    async fn busy_registration_pauses_a_disable_and_retries_the_same_get() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = local_node(&temp, &listener);
+        let mut cfg = initial_config(&node);
+        node.install_registration(cfg.clone(), 0).unwrap();
+        let mut sync = Sync::new(node.clone()).unwrap();
+        sync.confirm(false, 0, true).unwrap();
+        let path = node.settings.dir.join("node_snapshot.json");
+        let before = std::fs::read(&path).unwrap();
+        cfg.enabled = false;
+        cfg.config_version += 1;
+        let body = serde_json::to_string(&cfg).unwrap();
+        let guard = lock_registration(&node.settings.dir).unwrap();
+        assert!(matches!(poll_get_response(&mut sync, &listener, 3, "200 OK", &body).await,
+            Err(Failure::Storage)));
+        assert!(!node.control.accepting_new_pairs() && !node.superseded());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(guard);
+        assert!(poll_get_response(&mut sync, &listener, 3, "200 OK", &body).await.unwrap());
+        assert_eq!(Snapshot::load(&node.settings, &node.instance).unwrap().unwrap().config, cfg);
+        assert!(!node.control.accepting_new_pairs());
+    }
+
+    #[tokio::test]
+    async fn legacy_snapshot_restores_offline_and_gets_a_boot_marker_on_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = local_node(&temp, &listener);
+        old.install_registration(initial_config(&old), 0).unwrap();
+        let path = old.settings.dir.join("node_snapshot.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(value.as_object_mut().unwrap().remove("boot_id").is_some());
+        let legacy = serde_json::to_vec(&value).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        let new = prepare(restart(&old, &old.settings.token));
+        assert!(new.state().saved.is_some());
+        let mut sync = tokio::time::timeout(Duration::from_secs(1), new.initialize()).await.unwrap().unwrap();
+        assert!(new.control.accepting_new_pairs() && new.heartbeat_context().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        register_over_http(&mut sync, &listener, async {}).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["boot_id"], new.boot_id);
+        assert!(new.heartbeat_context().is_some());
     }
 
     #[tokio::test]
@@ -1017,7 +1141,7 @@ mod tests {
                     } else if change == "newer" {
                         cfg.config_version += 1;
                     }
-                    let mut disk = Snapshot::new(&node.settings, &node.instance, cfg).unwrap();
+                    let mut disk = Snapshot::new(&node.settings, &node.instance, &node.boot_id, cfg).unwrap();
                     disk.revoked = change == "revoked";
                     disk.save(&node.settings.dir).unwrap();
                 }
@@ -1103,7 +1227,7 @@ mod tests {
             node.install(cfg.clone(), 0).unwrap();
             let path = node.settings.dir.join("node_snapshot.json");
             let mut disk = cfg.clone();
-            let mut value = Snapshot::new(&node.settings, &node.instance, disk.clone()).unwrap();
+            let mut value = Snapshot::new(&node.settings, &node.instance, &node.boot_id, disk.clone()).unwrap();
             match change {
                 "newer" | "content" | "key" => {
                     match change {
@@ -1111,7 +1235,7 @@ mod tests {
                         "content" => disk.enabled = false,
                         _ => disk.public_key = base64::encode([8; 32]),
                     }
-                    value = Snapshot::new(&node.settings, &node.instance, disk).unwrap();
+                    value = Snapshot::new(&node.settings, &node.instance, &node.boot_id, disk).unwrap();
                 }
                 "revoked" => value.revoked = true,
                 "token" => {
@@ -1119,7 +1243,7 @@ mod tests {
                         uid: node.settings.uid.clone(), url: node.settings.url.clone(),
                         dir: node.settings.dir.clone(), token: "b".repeat(48),
                     };
-                    value = Snapshot::new(&other, &node.instance, disk).unwrap();
+                    value = Snapshot::new(&other, &node.instance, &node.boot_id, disk).unwrap();
                 }
                 "instance" => {
                     std::fs::write(node.settings.dir.join("instance_uid"),
