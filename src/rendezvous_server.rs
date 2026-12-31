@@ -209,6 +209,7 @@ type Receiver = mpsc::UnboundedReceiver<Data>;
 // Count both running registrations and unsent replies. A full set is
 // backpressure, not a reason to stop servicing heartbeats and accepts.
 const MAX_UDP_REGISTRATIONS: usize = 64;
+const MAX_UDP_PAYLOAD: u64 = 65_507;
 type UdpRegistrations = JoinSet<(SocketAddr, register_pk_response::Result)>;
 const MAX_ONLINE_PEERS: usize = 2_000;
 const MAX_SIGNAL_CONNECTIONS: usize = 16_384;
@@ -3146,6 +3147,11 @@ async fn udp_send(
     msg: &impl hbb_common::protobuf::Message,
     addr: SocketAddr,
 ) -> ResultType<()> {
+    let size = msg.compute_size();
+    if size > MAX_UDP_PAYLOAD {
+        log::debug!("Dropping oversized UDP message ({size} bytes)");
+        return Ok(());
+    }
     match socket {
         FramedSocket::Direct(framed) => {
             framed.get_ref().send_to(&msg.write_to_bytes()?, addr).await?;
@@ -4289,6 +4295,26 @@ mod tests {
         ] {
             assert!(!is_unicast_source(bad.parse().unwrap()), "{bad}");
         }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn udp_drops_oversized_messages_but_sends_the_exact_limit() {
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let receiver = hbb_common::tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = receiver.local_addr().unwrap();
+        // Field 1 carries one tag byte and a three-byte length at this size.
+        let mut msg = RegisterPeer {
+            id: "a".repeat(MAX_UDP_PAYLOAD as usize + 1 - 4),
+            ..Default::default()
+        };
+        assert_eq!(msg.compute_size(), MAX_UDP_PAYLOAD + 1);
+        udp_send(&mut socket, &msg, addr).await.unwrap();
+        msg.id.pop();
+        assert_eq!(msg.compute_size(), MAX_UDP_PAYLOAD);
+        udp_send(&mut socket, &msg, addr).await.unwrap();
+        let mut buf = vec![0; MAX_UDP_PAYLOAD as usize + 1];
+        let (n, _) = timeout(2_000, receiver.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], &msg.write_to_bytes().unwrap()[..]);
     }
 
     /// A send that fails leaves nothing behind: the next one, to another
