@@ -18,53 +18,44 @@ deployment scripts and Web images that copy the binaries. Use the new names
 for fresh installations. Check the [upgrade steps](#upgrading-an-existing-server)
 before changing an existing deployment.
 
-This fork builds on [CortenDesk Server 1.5.1](https://github.com/marcpope/cortendesk-server/tree/v1.5.1)
-and [rustdesk-server](https://github.com/rustdesk/rustdesk-server). It retains
-the ID and relay protocol used by RustDesk clients. Clients connecting to the
-same service need the matching public key and permission to connect.
+Clients on the same service need the matching public key and permission to connect.
 
-## Why this fork exists
+## Signalling
 
-Signed-in RustDesk clients from 1.4.1 send their API token over an encrypted
+Signed-in clients send their API token over an encrypted
 signalling channel. A client waiting for a signed key from a server without
 that exchange can time out with `Failed to secure tcp: deadline has elapsed`.
 
 `idesk-hbbs` implements the server side of the exchange. Older clients that
 skip the offer can still use the original signalling path.
 
-## What is different from upstream
+## Transport support
 
 - `idesk-hbbs` signs the signalling offer with its server key and encrypts
   the TCP connection once the key exchange completes.
 - Clients never run this exchange against the relay (`idesk-hbbr`).
 - WebSocket clients skip this exchange. Use a TLS reverse proxy for WSS.
-- WebRTC signalling for RustDesk 1.5 clients: `idesk-hbbs` passes the WebRTC offer,
+- WebRTC signalling: `idesk-hbbs` passes the WebRTC offer,
   answer and ICE candidates between the two machines, so a client with
-  `enable-webrtc` on can connect over WebRTC. Upstream `hbbs` drops them and
-  those clients fall back to their other transports. Only on encrypted
-  connections, and only between the two machines in the request.
+  `enable-webrtc` on can connect over WebRTC. Signalling is limited to encrypted
+  connections between the two machines in the request.
 - Desktop clients can register over WebSocket or TCP and stay online, so a
-  client can use the server through port 443 alone (since 1.3.0). Upstream
-  `hbbs` refuses these registrations. See
+  client can use the server through port 443 alone. See
   [WebSocket desktop clients](#websocket-desktop-clients).
-- Key exchange version 1 for RustDesk 1.5: a key per direction, bound to a
+- Key exchange version 1: a key per direction, bound to a
   transcript of the exchange (since 1.4.0).
-- UDP hole punching and IPv6 peer-to-peer for RustDesk 1.5 clients (since
-  1.4.0). `UDP_PUNCH=N` / `IPV6_PUNCH=N` turn them off.
+- UDP hole punching and IPv6 peer-to-peer for supported clients. `UDP_PUNCH=N` / `IPV6_PUNCH=N` turn them off.
 - Client addresses on the WebSocket ports come from `X-Forwarded-For` only
   when a proxy listed in `TRUSTED_PROXIES` sends it (since 1.3.0).
 - The iDesk console can set device policies, identify the connection path
   (LAN, hole punch, WebRTC or relay) and collect relay session reports.
   The `release-id` command lets an administrator free a device ID.
-- Fixes from the upstream backlog: relay legs that arrive together are paired,
+- Relay legs that arrive together are paired,
   stuck relay writes time out, one failed UDP reply no longer rebuilds the
   socket, message size caps before sign-in, idle peers pruned from memory, key
   files that can't be read stop the server, per-IP registration limits as
-  settings, and more. Several are based on upstream issues and pull requests,
-  each credited in CHANGES.md.
-- Packaging trimmed to what is published here: Docker images and static Linux
-  binaries. Upstream's Debian packaging, Windows installer UI, s6 image and
-  Kubernetes example are not carried.
+  settings, and more.
+- Releases include Docker images and static Linux binaries.
 
 Full detail, with dates, is in [CHANGES.md](CHANGES.md).
 
@@ -218,7 +209,7 @@ default), for example `printf 'release-id 123456789' | nc 127.0.0.1 21115`.
 See [Runtime console](docs/environment-variables.md#runtime-console) for the
 replies.
 
-A RustDesk 1.5 controller with `enable-udp-punch` or `enable-ipv6-punch` set to `Y` can
+A controller with `enable-udp-punch` or `enable-ipv6-punch` set to `Y` can
 connect directly over UDP or IPv6 instead of the relay. Both need UDP 21116
 reachable on `idesk-hbbs`. Off with `UDP_PUNCH=N` / `IPV6_PUNCH=N`. Older clients
 are served as before.
@@ -308,7 +299,7 @@ incoming-only devices, which is best effort for signed-out clients.
 
 ## WebSocket desktop clients
 
-Since 1.3.0, RustDesk desktop clients (1.4 and later) can use this server over
+Desktop clients can use this server over
 WebSocket only, so everything goes through port 443. Upstream `hbbs` answers
 their registration with `NOT_SUPPORT`, so they never show as online. The same
 registration over plain TCP serves clients that use a proxy or have
@@ -364,12 +355,3 @@ Server tag once and uses the same multi-platform digest throughout its build.
 
 Publishing a release also uploads the Linux binaries and the corresponding
 source archive, `idesk-server-<tag>-src.tar.gz`, including `libs/hbb_common`.
-
-## Licence
-
-AGPL-3.0-only, inherited from rustdesk-server. See [LICENSE](LICENSE) and
-[NOTICE](NOTICE).
-
-RustDesk is a trademark of its owners. This project is not affiliated with,
-endorsed by, or supported by the RustDesk project. Report problems with
-these builds to the iDesk Server maintainers.

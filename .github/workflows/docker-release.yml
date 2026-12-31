@@ -216,4 +216,3 @@ jobs:
           labels: |
             org.opencontainers.image.title=iDesk Server
             org.opencontainers.image.description=ID/rendezvous and relay servers for iDesk clients, with encrypted signalling.
-            org.opencontainers.image.licenses=AGPL-3.0-only
