@@ -8,6 +8,8 @@
 //! 127.0.0.1, so hbbs sees two hosts and sends `PunchHole` rather than asking
 //! for LAN addresses. That needs Linux, where all of 127/8 is on loopback.
 
+mod support;
+
 use hbb_common::{
     bytes::Bytes,
     bytes_codec::BytesCodec,
@@ -25,7 +27,6 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::{box_, secretbox, sign};
 use std::{
-    io::{BufRead, BufReader},
     net::SocketAddr,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -49,26 +50,19 @@ impl Drop for Hbbs {
 }
 
 fn spawn_hbbs(dir: &std::path::Path, port: i32) -> (Hbbs, sign::PublicKey, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
+    let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbs"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", "_"])
         .env("TEST_HBBS", "no")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .expect("hbbs starts");
-    let stdout = child.stdout.take().expect("stdout piped");
-    let mut key = None;
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        if let Some(k) = line.split("Key: ").nth(1) {
-            key = Some(k.trim().to_owned());
-            break;
-        }
-    }
-    let key = key.expect("hbbs logs its key");
+    let mut hbbs = Hbbs(child);
+    let key = support::wait_hbbs(&mut hbbs.0, dir, port);
     let raw = base64::decode(&key).expect("key is base64");
     let pk = sign::PublicKey::from_slice(&raw).expect("key is an ed25519 public key");
-    (Hbbs(child), pk, key)
+    (hbbs, pk, key)
 }
 
 /// A device's UDP registration: where hbbs forwards requests for it.

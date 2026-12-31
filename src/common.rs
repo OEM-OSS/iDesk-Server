@@ -115,7 +115,7 @@ pub async fn listen_console(
     match console_addr(bind_addr, port) {
         Some(addr) => {
             let listener = hbb_common::tcp::new_listener(addr, true).await?;
-            log::info!("Listening on tcp {} for the console", addr);
+            log::info!("Console listener ready");
             Ok(Some(listener))
         }
         None => Ok(None),
@@ -161,7 +161,7 @@ pub(crate) fn test_if_valid_server(host: &str, name: &str) -> ResultType<SocketA
             .context("")
     };
     if res.is_err() {
-        log::error!("Invalid {} {}: {:?}", name, host, res);
+        log::error!("Invalid {name} address");
     }
     res
 }
@@ -173,7 +173,7 @@ pub(crate) fn get_servers(s: &str, tag: &str) -> Vec<String> {
         .filter(|x| !x.is_empty() && test_if_valid_server(x, tag).is_ok())
         .map(|x| x.to_owned())
         .collect();
-    log::info!("{}={:?}", tag, servers);
+    log::info!("Configured {} {tag} addresses", servers.len());
     servers
 }
 
@@ -297,7 +297,7 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
     for path in dotenv.into_iter().chain(config) {
         // Parse errors may carry the offending line, including secret values.
         let file = Ini::load_from_file(path)
-            .map_err(|_| hbb_common::anyhow::anyhow!("Could not read or parse server configuration: {path}"))?;
+            .map_err(|_| hbb_common::anyhow::anyhow!("Could not read or parse server configuration"))?;
         let Some(section) = file.section(None::<String>) else {
             continue;
         };
@@ -315,7 +315,7 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
             if link.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "Y")
                 && layer.get(POLICY_FAIL_CLOSED).is_some_and(|v| v == "N")
             {
-                hbb_common::bail!("{POLICY_FAIL_CLOSED} in {path} conflicts with the managed iDesk Web environment");
+                hbb_common::bail!("{POLICY_FAIL_CLOSED} in configuration file conflicts with the managed iDesk Web environment");
             }
             for key in [CONSOLE_URL, SERVER_SECRET] {
                 let Some(value) = layer.get(key).filter(|v| !v.is_empty()) else {
@@ -328,7 +328,7 @@ pub fn load_config(config: Option<&str>) -> Result<()> {
                     value == expected
                 };
                 if !matches {
-                    hbb_common::bail!("{key} in {path} conflicts with the managed iDesk Web environment");
+                    hbb_common::bail!("{key} in configuration file conflicts with the managed iDesk Web environment");
                 }
             }
         }
@@ -480,10 +480,7 @@ fn resolve_key_path(path: &Path) -> ResultType<PathBuf> {
         path.pop();
         path.push(target);
     }
-    hbb_common::anyhow::bail!(
-        "Too many key symlinks (limit: {MAX_KEY_SYMLINKS}): {}",
-        path.display()
-    );
+    hbb_common::anyhow::bail!("Too many key symlinks (limit: {MAX_KEY_SYMLINKS})");
 }
 
 /// On Unix, restricts access from creation so another user cannot retain a readable descriptor.
@@ -508,7 +505,7 @@ fn create_private_key_file(path: &str, contents: &[u8]) -> ResultType<()> {
     if let Err(err) = result {
         drop(file);
         fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove {} after {err:#}", path.display()))?;
+            .with_context(|| format!("Failed to remove private key file after {err:#}"))?;
         return Err(err);
     }
     Ok(())
@@ -547,10 +544,7 @@ fn public_key_target(path: &Path, pk: &str) -> ResultType<Option<PathBuf>> {
     match fs::read_to_string(&path) {
         Ok(contents) if contents.trim() == pk => Ok(None),
         Ok(_) => {
-            log::warn!(
-                "{} does not match the private key in id_ed25519; rewriting it with the key derived from id_ed25519",
-                path.display()
-            );
+            log::warn!("Replacing mismatched public key file");
             Ok(Some(path))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some(path)),
@@ -575,10 +569,7 @@ fn write_public_key(path: &str, pk: &str, required: bool) -> ResultType<()> {
         Ok(file) => file,
         // Existing private keys may be provisioned in a read-only directory.
         Err(err) if !required => {
-            log::warn!(
-                "Failed to create {}: {err}; using the existing private key",
-                path.display()
-            );
+            log::warn!("Cannot create public key file ({:?}), using the existing private key", err.kind());
             return Ok(());
         }
         Err(err) => return Err(err).context("Failed to create public key file"),
@@ -628,7 +619,7 @@ pub(crate) fn gen_sk_for_db(wait: u64, db: &str) -> ResultType<(String, Option<s
             let sk = sign::SecretKey::from_slice(&sk).context("Malformed private key")?;
             let pk = base64::encode(sk.public_key());
             write_public_key(&pub_file, &pk, false)?;
-            log::info!("Private key comes from {}", sk_file);
+            log::info!("Loaded server key pair");
             return Ok((pk, Some(sk)));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -659,8 +650,7 @@ pub(crate) fn gen_sk_for_db(wait: u64, db: &str) -> ResultType<(String, Option<s
     create_private_key_file(sk_file, base64::encode(&sk).as_bytes())
         .context("Failed to create private key file")?;
     write_public_key(&pub_file, &pk, true)?;
-    log::info!("Private/public key written to {}/{}", sk_file, pub_file);
-    log::debug!("Public key: {}", pk);
+    log::info!("Created server key pair");
     Ok((pk, Some(sk)))
 }
 
@@ -719,7 +709,7 @@ pub fn parse_trusted_proxies(value: &str) -> ResultType<Vec<ipnetwork::IpNetwork
         .filter(|s| !s.is_empty())
         .map(|item| {
             item.parse::<ipnetwork::IpNetwork>()
-                .map_err(|err| hbb_common::anyhow::anyhow!("invalid trusted proxy {}: {}", item, err))
+                .map_err(|_| hbb_common::anyhow::anyhow!("invalid trusted proxy"))
         })
         .collect()
 }
@@ -730,7 +720,7 @@ pub fn init_trusted_proxies() -> ResultType<()> {
     if proxies.is_empty() {
         log::info!("No trusted proxies: X-Forwarded-For is ignored");
     } else {
-        log::info!("Trusted proxies: {:?}", proxies);
+        log::info!("Configured {} trusted proxies", proxies.len());
     }
     TRUSTED_PROXIES.set(proxies).ok();
     Ok(())

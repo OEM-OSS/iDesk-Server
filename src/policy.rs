@@ -602,8 +602,8 @@ fn load_cache(path: &Path, fail_closed: bool, relays: &RelayPool) -> Option<Snap
         .ok()?;
     let mut snap = Snapshot::parse(&body).ok()?;
     snap.relay_runtime = None;
-    if let Err(err) = snap.apply_pool(relays) {
-        log::warn!("Policy: ignoring the cached relay pool: {err}");
+    if snap.apply_pool(relays).is_err() {
+        log::warn!("Policy: ignoring invalid cached relay pool");
     }
     // When starting in strict mode the old cache may predate a change
     // from open to approved-only. Only the live console may reopen access.
@@ -677,9 +677,9 @@ async fn run(url: String, secret: String, every: Duration, relays: RelayPool) {
                 }
                 failing = false;
             }
-            Err(err) => {
+            Err(_) => {
                 if !failing {
-                    log::warn!("Console link: policy update error: {err}");
+                    log::warn!("Console link: policy update failed");
                 }
                 failing = true;
             }

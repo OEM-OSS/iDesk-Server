@@ -714,7 +714,7 @@ async fn handle_connection(
     }
     let ip = ip.to_string();
     if BLOCKLIST.read().await.get(&ip).is_some() {
-        log::info!("{} blocked", ip);
+        log::info!("Blocked relay source");
         return;
     }
     let key = key.to_owned();
@@ -752,7 +752,7 @@ async fn make_pair(
             return Ok(());
         }
         if BLOCKLIST.read().await.get(&addr.ip().to_string()).is_some() {
-            log::info!("{} blocked", addr.ip());
+            log::info!("Blocked relay source");
             return Ok(());
         }
         make_pair_(ws_stream, addr, key, handshake).await;
@@ -779,7 +779,7 @@ async fn make_pair_(
     let Ok(request) = RendezvousMessage::parse_from_bytes(&bytes) else { return };
     let Some(rendezvous_message::Union::RequestRelay(rf)) = request.union else { return };
     if !key.is_empty() && rf.licence_key != key {
-        log::warn!("Relay authentication failed from {} - invalid key", addr);
+        log::warn!("Relay authentication failed: invalid key");
         return;
     }
     if crate::common::validate_relay_uuid(&rf.uuid).is_err() {
@@ -803,7 +803,7 @@ async fn make_pair_(
             addr,
         };
         if peers.insert(rf.uuid, waiter) {
-            log::info!("New relay request from {}", addr);
+            log::info!("New relay request");
         }
         return;
     };
@@ -821,7 +821,7 @@ async fn make_pair_(
     }
     let rates = control.rates.read().unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(SessionRates::legacy);
-    log::info!("Relay request from {} got paired", addr);
+    log::info!("Relay paired");
     let report = crate::relay_report::opened(
         &rf.uuid,
         (&rf.id, rf.conn_type.value(), addr),
@@ -839,10 +839,10 @@ async fn make_pair_(
     }
     let mut carried = 0;
     let limiter = control.limiter.clone();
-    if let Err(err) = relay(&ips, &mut stream, peer, limiter, rates, id.clone(), &mut carried).await {
-        log::info!("Relay of {} closed: {}", addr, err);
+    if relay(&ips, &mut stream, peer, limiter, rates, id.clone(), &mut carried).await.is_err() {
+        log::info!("Relay closed after an error");
     } else {
-        log::info!("Relay of {} closed", addr);
+        log::info!("Relay closed");
     }
     USAGE.write().await.remove(&id);
     if let Some(report) = report {
@@ -952,8 +952,7 @@ async fn relay(
             {
                 downgrade = true;
                 log::info!(
-                    "Downgrade {}, exceed downgrade threshold {}bit/ms in {}ms",
-                    id,
+                    "Downgrade, exceeded threshold {}bit/ms in {}ms",
                     downgrade_threshold,
                     elapsed
                 );
@@ -983,7 +982,6 @@ fn get_server_sk(key: &str) -> ResultType<String> {
     let mut key = key.to_owned();
     if let Ok(sk) = base64::decode(&key) {
         if sk.len() == sign::SECRETKEYBYTES {
-            log::info!("The key is a crypto private key");
             key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
         }
     }
@@ -994,7 +992,7 @@ fn get_server_sk(key: &str) -> ResultType<String> {
     }
 
     if !key.is_empty() {
-        log::info!("Key: {}", key);
+        log::info!("Relay key configured");
     }
 
     Ok(key)

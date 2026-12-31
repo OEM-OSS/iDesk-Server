@@ -637,7 +637,7 @@ fn positive_arg<T: std::str::FromStr + PartialOrd + Default + std::fmt::Display>
     match value.trim().parse::<T>() {
         Ok(n) if n > T::default() => n,
         _ => {
-            log::warn!("Invalid {name} {value:?}, using {default}");
+            log::warn!("Invalid {name}, using {default}");
             default
         }
     }
@@ -789,7 +789,7 @@ impl RendezvousServer {
         let software_url = get_arg("software-url");
         let version = hbb_common::get_version_from_url(&software_url);
         if !version.is_empty() {
-            log::info!("software_url: {}, version: {}", software_url, version);
+            log::info!("Software updates configured");
         }
         let mask = get_arg("mask").parse().ok();
         let local_ip = if mask.is_none() {
@@ -824,8 +824,6 @@ impl RendezvousServer {
                 advertised_relay: get_arg("idesk-relay-advertised").trim().to_owned(),
             }),
         };
-        log::info!("mask: {:?}", rs.inner.mask);
-        log::info!("local-ip: {:?}", rs.inner.local_ip);
         std::env::set_var("PORT_FOR_API", port.to_string());
         let relay_pool = rs.relay_pool.clone();
         policy::start(relay_pool.clone());
@@ -834,12 +832,7 @@ impl RendezvousServer {
         let mut listener2 = create_tcp_listener(bind_addr, nat_port).await?;
         let mut listener3 = create_tcp_listener(bind_addr, ws_port).await?;
         let mut listener_console = listen_console(bind_addr, nat_port as _).await?;
-        log::info!("Listening on tcp/udp {}", listener.local_addr()?);
-        log::info!(
-            "Listening on tcp {}, extra port for NAT test",
-            listener2.local_addr()?
-        );
-        log::info!("Listening on websocket {}", listener3.local_addr()?);
+        log::info!("Listening on tcp/udp :{port}, NAT test :{nat_port}, websocket :{ws_port}");
         let test_addr = get_arg("TEST_HBBS");
         if get_arg("ALWAYS_USE_RELAY").to_uppercase() == "Y" {
             ALWAYS_USE_RELAY.store(true, Ordering::SeqCst);
@@ -876,10 +869,10 @@ impl RendezvousServer {
                         let mut test_addr = test_addr;
                         test_addr.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                         if let Err(err) = test_hbbs(test_addr).await {
-                            log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
+                            log::error!("Failed to run idesk-hbbs test: {err}");
                         }
                     } else {
-                        log::error!("Failed to run idesk-hbbs test with {test_addr}: {err}");
+                        log::error!("Failed to run idesk-hbbs test: {err}");
                     }
                 }
             });
@@ -971,7 +964,7 @@ impl RendezvousServer {
                     match reply {
                         Ok((addr, result)) => {
                             if let Err(err) = send_rk_res(socket, addr, result).await {
-                                log::debug!("UDP registration reply to {addr} failed: {err}");
+                                log::debug!("UDP registration reply failed: {err}");
                             }
                         }
                         Err(err) => log::error!("UDP registration failed: {err}"),
@@ -981,7 +974,7 @@ impl RendezvousServer {
                     match data {
                         Data::Msg(msg, addr) => {
                             if let Err(err) = udp_send(socket, msg.as_ref(), addr).await {
-                                log::debug!("UDP send to {} failed: {}", addr, err);
+                                log::debug!("UDP send failed: {}", err);
                             }
                         }
                         Data::RelayServers0(rs) => {
@@ -1001,7 +994,7 @@ impl RendezvousServer {
                                 continue;
                             }
                             if let Err(err) = self.handle_udp(&bytes, addr, socket, registrations).await {
-                                log::debug!("UDP reply to {} failed: {}", addr, err);
+                                log::debug!("UDP reply failed: {}", err);
                             }
                         }
                         #[cfg(windows)]
@@ -1084,7 +1077,7 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
-                        log::trace!("New peer registered: {:?} {:?}", peer_id_for_log(&rp.id), &addr);
+                        log::trace!("New peer registered");
                         self.update_addr(rp.id, addr, socket, &rp.relay_hints).await?;
                         if self.inner.serial > rp.serial {
                             let mut msg_out = RendezvousMessage::new();
@@ -1152,9 +1145,8 @@ impl RendezvousServer {
                                 .collect(),
                         );
                         log::info!(
-                            "configure updated: serial={} rendezvous-servers={:?}",
-                            self.inner.serial,
-                            self.rendezvous_servers
+                            "Updated configuration, {} rendezvous servers",
+                            self.rendezvous_servers.len()
                         );
                     }
                 }
@@ -1266,14 +1258,7 @@ impl RendezvousServer {
                 let ip_changed = !same_registered_ip(&peer.info.ip, client_ip);
                 if peer.uuid == rk.uuid {
                     if ip_changed && peer.pk != rk.pk {
-                        log::warn!(
-                            "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                            peer_id_for_log(&id),
-                            ip,
-                            rk.pk,
-                            peer.info.ip,
-                            peer.pk,
-                        );
+                        log::warn!("Peer registration rejected: address and key mismatch");
                         drop(peer);
                         return UUID_MISMATCH;
                     }
@@ -1320,7 +1305,7 @@ impl RendezvousServer {
         if changed {
             let result = self
                 .pm
-                .update_pk(id.clone(), peer.clone(), addr, rk.uuid, rk.pk, ip)
+                .update_pk(id.clone(), peer.clone(), rk.uuid, rk.pk, ip)
                 .await;
             if result != register_pk_response::Result::OK {
                 return result;
@@ -1374,7 +1359,7 @@ impl RendezvousServer {
                     if !ph.webrtc_sdp_offer.is_empty() {
                         let secure = sink.as_ref().map_or(false, |s| s.is_secure());
                         if !secure || ph.webrtc_sdp_offer.len() > webrtc_signal::MAX_SDP_LEN {
-                            log::debug!("Dropped a WebRTC offer from {:?}: not encrypted or too long", addr);
+                            log::debug!("Dropped a WebRTC offer: not encrypted or too long");
                             ph.webrtc_sdp_offer.clear();
                         }
                     }
@@ -1384,12 +1369,12 @@ impl RendezvousServer {
                 }
                 rendezvous_message::Union::RequestRelay(mut rf) => {
                     if rf.id.len() > MAX_PEER_ID_LEN {
-                        log::warn!("Drop RequestRelay from {}: peer ID too long ({} bytes)", peer_ip, rf.id.len());
+                        log::warn!("Drop RequestRelay: peer ID too long ({} bytes)", rf.id.len());
                         return TcpActivity::Complete;
                     }
                     // The length only: relay uuids are not logged.
                     if let Err(err) = validate_relay_uuid(&rf.uuid) {
-                        log::warn!("Drop RequestRelay from {}: {} (length {})", peer_ip, err, rf.uuid.len());
+                        log::warn!("Drop RequestRelay - {} (length {})", err, rf.uuid.len());
                         return TcpActivity::Complete;
                     }
                     let access = policy::check_initiator_auth(&rf.token, peer_ip, &rf.id)
@@ -1412,8 +1397,7 @@ impl RendezvousServer {
                     let target_ip = match result {
                         Ok(ip) => ip,
                         Err(reason) => {
-                            log::info!("Policy: refused relay from {} to {}: {}",
-                                peer_ip, peer_id_for_log(&rf.id), reason);
+                            log::info!("Policy: refused relay: {reason}");
                             Self::send_to_sink(sink, Self::relay_refusal(reason)).await;
                             return TcpActivity::Complete;
                         }
@@ -1436,7 +1420,7 @@ impl RendezvousServer {
                 }
                 rendezvous_message::Union::RelayResponse(mut rr) => {
                     if let Err(err) = validate_relay_response(&rr.uuid, &rr.relay_server) {
-                        log::warn!("Drop RelayResponse from {}: {} (length {})", peer_ip, err, rr.uuid.len());
+                        log::warn!("Drop RelayResponse - {} (length {})", err, rr.uuid.len());
                         return TcpActivity::Complete;
                     }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
@@ -1447,7 +1431,7 @@ impl RendezvousServer {
                     rr.socket_addr = Default::default();
                     rr.webrtc_sdp_answer = Self::checked_answer(std::mem::take(&mut rr.webrtc_sdp_answer));
                     if !rr.webrtc_sdp_answer.is_empty() {
-                        log::info!("WebRTC answer with relay from {} to {}", peer_id_for_log(rr.id()), addr_b);
+                        log::info!("WebRTC answer with relay");
                     }
                     let id = rr.id().to_owned();
                     rr.socket_addr_v6 = self.reply_v6(
@@ -1495,7 +1479,7 @@ impl RendezvousServer {
                         AddrMangle::decode(&la.socket_addr), peer_ip, &la.id, &la.relay_server, None,
                     ).await else { return TcpActivity::Complete };
                     policy::note_local_addr(&la.id, AddrMangle::decode(&la.local_addr), peer_ip);
-                    allow_err!(self.handle_local_addr(la, addr, (!ws).then_some(peer_ip), reply).await);
+                    allow_err!(self.handle_local_addr(la, (!ws).then_some(peer_ip), reply).await);
                 }
                 rendezvous_message::Union::IceCandidate(ice) => {
                     return self.handle_ice_candidate(ice, addr, peer_ip).await;
@@ -1575,17 +1559,12 @@ impl RendezvousServer {
                 old.last_reg_time = Instant::now();
                 policy::note_registration(&id, ip);
             }
-            let ip_change = if ip_change && old.reg_pk.0 <= 2 {
-                Some(old.socket_addr.to_string())
-            } else {
-                None
-            };
-            (request_pk, ip_change)
+            (request_pk, ip_change && old.reg_pk.0 <= 2)
         } else {
-            (true, None)
+            (true, false)
         };
-        if let Some(old) = ip_change {
-            log::info!("IP change of {} from {} to {}", peer_id_for_log(&id), old, socket_addr);
+        if ip_change {
+            log::info!("Peer address changed");
         }
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_register_peer_response(RegisterPeerResponse {
@@ -1606,11 +1585,11 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         // punch hole sent from B, tell A that B is ready to be connected
         let addr_a = AddrMangle::decode(&phs.socket_addr);
-        log::debug!("TCP punch hole response to {:?} from {:?}", &addr_a, &addr);
+        log::debug!("TCP punch hole response");
         let socket_addr_v6 =
             self.reply_v6(addr_a, &phs.id, &phs.version, sender, &phs.socket_addr_v6);
         if !phs.webrtc_sdp_answer.is_empty() {
-            log::info!("WebRTC answer from {} to {}", peer_id_for_log(&phs.id), addr_a);
+            log::info!("WebRTC answer");
         }
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
@@ -1650,7 +1629,7 @@ impl RendezvousServer {
         let Some((controller, attempt)) = self.claim_reply(
             addr_a, addr.ip(), &phs.id, &phs.relay_server, None,
         ).await else { return };
-        log::debug!("UDP punch hole response to {:?} from {:?}", addr_a, addr);
+        log::debug!("UDP punch hole response");
         let socket_addr_v6 = self.reply_v6(addr_a, &phs.id, &phs.version, Some(addr.ip()), &phs.socket_addr_v6);
         let mut p = PunchHoleResponse {
             socket_addr: AddrMangle::encode(try_into_v4(addr)).into(),
@@ -1700,7 +1679,7 @@ impl RendezvousServer {
         if !punch::usable_v6(addr) || !punches.v6_back_allowed(addr, now) {
             return Bytes::new();
         }
-        log::debug!("IPv6 address of {} back to {}", peer_id_for_log(id), addr_a);
+        log::debug!("IPv6 address reply");
         AddrMangle::encode(addr).into()
     }
 
@@ -1709,13 +1688,12 @@ impl RendezvousServer {
     async fn handle_local_addr(
         &mut self,
         la: LocalAddr,
-        addr: SocketAddr,
         sender: Option<IpAddr>,
         (controller, attempt): (Connection, RelayAttempt),
     ) -> ResultType<()> {
         // relay local addrs of B to A
         let addr_a = AddrMangle::decode(&la.socket_addr);
-        log::debug!("TCP local addrs response to {:?} from {:?}", &addr_a, &addr);
+        log::debug!("TCP local addresses response");
         let socket_addr_v6 = self.reply_v6(addr_a, &la.id, &la.version, sender, &la.socket_addr_v6);
         let mut msg_out = RendezvousMessage::new();
         let mut p = PunchHoleResponse {
@@ -1744,7 +1722,7 @@ impl RendezvousServer {
         let mut ph = ph;
         let webrtc_offer = std::mem::take(&mut ph.webrtc_sdp_offer);
         if !key.is_empty() && ph.licence_key != key {
-            log::warn!("Authentication failed from {} - invalid key", addr);
+            log::warn!("Authentication failed: invalid key");
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -1761,14 +1739,14 @@ impl RendezvousServer {
             return Ok((msg_out, None));
         }
         if let Err(reason) = policy::check_initiator(&ph.token, peer_ip, &ph.id) {
-            log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&ph.id), reason);
+            log::info!("Policy: refused punch: {reason}");
             let refusal =
                 Self::punch_refusal(punch_hole_response::Failure::LICENSE_MISMATCH, reason);
             return Ok((refusal, None));
         }
         let id = std::mem::take(&mut ph.id);
         if let Err(reason) = policy::check_target(&id) {
-            log::info!("Policy: refused punch from {} to {}: {}", peer_ip, peer_id_for_log(&id), reason);
+            log::info!("Policy: refused punch: {reason}");
             let refusal = Self::punch_refusal(punch_hole_response::Failure::ID_NOT_EXIST, reason);
             return Ok((refusal, None));
         }
@@ -1869,12 +1847,7 @@ impl RendezvousServer {
             let (udp_port, socket_addr_v6) =
                 self.grant_punch(&ph, addr, peer_ip, &id, peer_addr, relay_forced, same_intranet);
             if same_intranet {
-                log::debug!(
-                    "Fetch local addr {:?} {:?} request from {:?}",
-                    id,
-                    peer_addr,
-                    addr
-                );
+                log::debug!("Fetch local addr request");
                 msg_out.set_fetch_local_addr(FetchLocalAddr {
                     socket_addr,
                     relay_server,
@@ -1883,12 +1856,7 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             } else {
-                log::debug!(
-                    "Punch hole {:?} {:?} request from {:?}",
-                    id,
-                    peer_addr,
-                    addr
-                );
+                log::debug!("Punch hole request");
                 // Only now, with the request allowed and going to the device,
                 // may candidates flow between the two.
                 let webrtc_sdp_offer = if !webrtc_offer.is_empty()
@@ -1898,7 +1866,7 @@ impl RendezvousServer {
                         .await
                         .open(try_into_v4(addr), &id, peer_addr.ip(), Instant::now())
                 {
-                    log::info!("WebRTC offer from {} to {}", addr, peer_id_for_log(&id));
+                    log::info!("WebRTC offer");
                     webrtc_offer
                 } else {
                     String::new()
@@ -1983,9 +1951,7 @@ impl RendezvousServer {
             return (0, Bytes::new());
         }
         log::debug!(
-            "Punch route {} -> {}: udp {}, ipv6 {}",
-            addr,
-            peer_id_for_log(id),
+            "Punch route: udp {}, ipv6 {}",
             udp_port > 0,
             v6.is_some()
         );
@@ -2173,7 +2139,7 @@ impl RendezvousServer {
             .pm
             .get_in_memory(id)
             .await
-            .ok_or_else(|| anyhow!("peer {} is unavailable", id))?;
+            .ok_or_else(|| anyhow!("peer is unavailable"))?;
         let peer = peer.read().await;
         let stream = peer
             .stream
@@ -2191,7 +2157,7 @@ impl RendezvousServer {
             self.tx.send(Data::Msg(msg.into(), addr))?;
             Ok(())
         } else {
-            bail!("peer {} is offline", id)
+            bail!("peer is offline")
         }
     }
 
@@ -2395,7 +2361,7 @@ impl RendezvousServer {
             return;
         }
         let configured = relay_endpoints(relay_servers);
-        log::info!("relay-servers={:?}", configured);
+        log::info!("Configured {} relay servers", configured.len());
         // Never resolve host names on the signalling loop. The first timer
         // tick (also requested after a settings change) probes the new pool.
         // A single endpoint needs no local lookup: it is advertised as-is.
@@ -2645,7 +2611,7 @@ impl RendezvousServer {
 
     async fn handle_listener(&self, stream: TcpStream, addr: SocketAddr, key: &str, ws: bool) {
         let Some(permit) = SIGNAL_CONNECTIONS.acquire(addr.ip()) else { return };
-        log::debug!("Tcp connection from {:?}, ws: {}", addr, ws);
+        log::debug!("TCP connection, ws: {ws}");
         let mut rs = self.clone();
         let key = key.to_owned();
         tokio::spawn(async move {
@@ -2724,7 +2690,7 @@ impl RendezvousServer {
                     }
                 }
             } else if connections.contains_key(&token) {
-                bail!("duplicate signalling endpoint {}", token);
+                bail!("duplicate signalling endpoint");
             }
             let (connection, rx, stop) = Connection::new(token, ws);
             connections.insert(token, Controller::new(connection.clone()));
@@ -2805,7 +2771,7 @@ impl RendezvousServer {
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
                                 if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
-                                    log::debug!("Registered stream id={} connection={} ws={}", peer_id_for_log(&id), connection.id, ws);
+                                    log::debug!("Registered stream, ws={ws}");
                                     bound = Some(id.clone());
                                 }
                             }
@@ -2848,11 +2814,7 @@ impl RendezvousServer {
             self.punches.lock().unwrap().close(connection.addr);
         }
         writer.close().await;
-        log::debug!(
-            "Tcp connection from {:?} closed (connection={})",
-            effective_addr,
-            connection.id
-        );
+        log::debug!("TCP connection closed");
         result
     }
 
@@ -2953,7 +2915,6 @@ impl RendezvousServer {
         let mut key = key.to_owned();
         if let Ok(sk) = base64::decode(&key) {
             if sk.len() == sign::SECRETKEYBYTES {
-                log::info!("The key is a crypto private key");
                 key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
                 let mut tmp = [0u8; sign::SECRETKEYBYTES];
                 tmp[..].copy_from_slice(&sk);
@@ -2970,7 +2931,7 @@ impl RendezvousServer {
         }
 
         if !key.is_empty() {
-            log::info!("Key: {}", key);
+            log::info!("Server key configured");
         }
         Ok((key, out_sk))
     }
@@ -3053,18 +3014,18 @@ impl SelfTest {
     /// cannot run on this address (for example no IPv6 loopback) and is
     /// returned. Later ones are logged and the send is retried: a request that
     /// was not sent gets no answer, so they do not count towards the timeout.
-    fn sent(&mut self, addr: SocketAddr, res: ResultType<()>) -> ResultType<()> {
+    fn sent(&mut self, res: ResultType<()>) -> ResultType<()> {
         match res {
             Ok(()) => {
                 if self.failing {
-                    log::info!("idesk-hbbs self-test: sending to {addr} works again");
+                    log::info!("idesk-hbbs self-test: sending works again");
                     self.failing = false;
                 }
             }
             Err(err) if !self.answered => return Err(err),
             Err(err) => {
                 if !self.failing {
-                    log::warn!("idesk-hbbs self-test: send to {addr} failed, retrying: {err}");
+                    log::warn!("idesk-hbbs self-test: send failed, retrying: {err}");
                     self.failing = true;
                 }
                 self.last_answer = Instant::now();
@@ -3108,15 +3069,15 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
                   if !state.answered {
                       bail!("Timeout of test_hbbs");
                   }
-                  log::error!("idesk-hbbs stopped answering its UDP self-test on {addr}; exiting to be restarted");
+                  log::error!("idesk-hbbs stopped answering its UDP self-test, exiting to be restarted");
                   std::process::exit(1);
               }
               let res = udp_send(&mut socket, &msg_out, addr).await;
-              state.sent(addr, res)?;
+              state.sent(res)?;
           }
           Some(Ok((bytes, _))) = socket.next() => {
-              if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-                 log::trace!("Recv {:?} of test_hbbs", msg_in);
+              if RendezvousMessage::parse_from_bytes(&bytes).is_ok() {
+                 log::trace!("Received hbbs self-test reply");
                  state.answer();
               }
           }
@@ -3193,19 +3154,19 @@ async fn create_udp_listener(
     }
     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port as _);
     if let Ok(s) = FramedSocket::new_reuse(&addr, true, rmem).await {
-        log::debug!("listen on udp {:?}", s.local_addr());
+        log::debug!("UDP listener ready");
         return Ok(s);
     }
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port as _);
     let s = FramedSocket::new_reuse(&addr, true, rmem).await?;
-    log::debug!("listen on udp {:?}", s.local_addr());
+    log::debug!("UDP listener ready");
     Ok(s)
 }
 
 #[inline]
 async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
     let s = listen_tcp(bind_addr, port as _).await?;
-    log::debug!("listen on tcp {:?}", s.local_addr());
+    log::debug!("TCP listener ready");
     Ok(s)
 }
 
@@ -4338,24 +4299,23 @@ mod tests {
 
     #[test]
     fn self_test_survives_failed_sends() {
-        let addr: SocketAddr = "127.0.0.1:21116".parse().unwrap();
         let failed = || -> ResultType<()> { Err(anyhow!("Operation not permitted (os error 1)")) };
         // Before any answer: the test cannot run here; the caller falls back.
         let mut state = SelfTest::new();
-        assert!(state.sent(addr, failed()).is_err());
+        assert!(state.sent(failed()).is_err());
         // Once hbbs has answered, a failed send is retried and never counts
         // towards the timeout, however long it lasts.
         let mut state = SelfTest::new();
         state.answer();
         state.last_answer = Instant::now() - Duration::from_secs(60);
         assert!(state.timed_out());
-        assert!(state.sent(addr, failed()).is_ok());
+        assert!(state.sent(failed()).is_ok());
         assert!(state.failing && !state.timed_out());
-        assert!(state.sent(addr, Ok(())).is_ok());
+        assert!(state.sent(Ok(())).is_ok());
         assert!(!state.failing);
         // Sends that work but get no answer still time out.
         state.last_answer = Instant::now() - Duration::from_secs(SelfTest::TIMEOUT_SECS + 1);
-        assert!(state.sent(addr, Ok(())).is_ok());
+        assert!(state.sent(Ok(())).is_ok());
         assert!(state.timed_out());
     }
 

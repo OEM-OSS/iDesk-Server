@@ -6,6 +6,8 @@
 //! Every peer here registers from 127.0.0.1, so the IP match always finds
 //! them; the tests pick who registers to decide what the match sees.
 
+mod support;
+
 use axum::{
     extract::Extension,
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -29,7 +31,6 @@ use hbb_common::{
 };
 use sodiumoxide::crypto::{auth::hmacsha256, hash::sha256};
 use std::{
-    io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -197,29 +198,14 @@ fn spawn_hbbs_env(
             .env("IDESK_SERVER_SECRET", SECRET)
             .env("IDESK_POLICY_INTERVAL", "1");
     }
-    launch_hbbs(cmd)
+    launch_hbbs(cmd, dir, port)
 }
 
-fn launch_hbbs(mut cmd: Command) -> (Hbbs, String) {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("hbbs starts");
-    let stdout = child.stdout.take().expect("stdout piped");
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Keep draining after the key so a chatty log can never fill the pipe.
-    std::thread::spawn(move || {
-        let mut tx = Some(tx);
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(k) = line.split("Key: ").nth(1) {
-                if let Some(tx) = tx.take() {
-                    tx.send(k.trim().to_owned()).ok();
-                }
-            }
-        }
-    });
-    let key = rx
-        .recv_timeout(Duration::from_secs(20))
-        .expect("hbbs logs its key");
-    (Hbbs(child), key)
+fn launch_hbbs(mut cmd: Command, dir: &std::path::Path, port: i32) -> (Hbbs, String) {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut hbbs = Hbbs(cmd.spawn().expect("hbbs starts"));
+    let key = support::wait_hbbs(&mut hbbs.0, dir, port);
+    (hbbs, key)
 }
 
 /// Run an hbbs admin command on its loopback port - 1.
@@ -458,7 +444,7 @@ async fn console_aliases_respect_the_priority_of_each_source() {
     cmd.args(["-c", "settings.ini"])
         .env("IDESK_CONSOLE_URL", "http://127.0.0.1:1")
         .env("IDESK_SERVER_SECRET", "inherited");
-    let (_hbbs, _) = launch_hbbs(cmd);
+    let (_hbbs, _) = launch_hbbs(cmd, dir.path(), PORT_CONFIG);
     wait_policy(PORT_CONFIG, "mode=approved").await;
 }
 
@@ -587,6 +573,26 @@ fn a_standalone_file_key_flag_cannot_hide_a_legacy_key() {
     assert!(!output.status.success() && error.contains("conflicts with KEY"));
     assert!(!error.contains("old-deployment-key"));
     assert!(!dir.path().join("id_ed25519").exists());
+}
+
+#[test]
+fn startup_does_not_log_key_material_or_update_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("startup.log");
+    let log = std::fs::File::create(&path).unwrap();
+    let port = 31646;
+    let mut server = Hbbs(hbbs_command(dir.path(), port)
+        .env("SOFTWARE_URL", "https://update.invalid/client-1.2.3.exe")
+        .env("RUST_LOG", "debug")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn().unwrap());
+    let key = support::wait_hbbs(&mut server.0, dir.path(), port);
+    drop(server);
+    let output = std::fs::read_to_string(&path).unwrap();
+    let private = std::fs::read_to_string(dir.path().join("id_ed25519")).unwrap();
+    assert!(!output.contains(&key) && !output.contains(private.trim()));
+    assert!(!output.contains("update.invalid") && !output.contains("Key: "));
 }
 
 #[test]
