@@ -29,6 +29,19 @@ that exchange can time out with `Failed to secure tcp: deadline has elapsed`.
 `idesk-hbbs` implements the server side of the exchange. Older clients that
 skip the offer can still use the original signalling path.
 
+## Query and relay policy
+
+All online lookups through the NAT, ID and WebSocket listeners share a
+rolling 60-second budget per source IP of 120 requests and 24,000 peers.
+Over-budget lookups receive an offline bitmap. When a proxy is used,
+configure trusted proxies to preserve the real source address.
+
+`IDESK_ONLINE_QUERY_POLICY=open` is the default. With `registered`, the
+source must have registered or renewed a device in the last 60 seconds,
+or the connection must already be bound to a device. A shared address
+does not establish device identity. Check large NAT deployments before
+enabling the stricter policy.
+
 ## Transport support
 
 - `idesk-hbbs` signs the signalling offer with its server key and encrypts

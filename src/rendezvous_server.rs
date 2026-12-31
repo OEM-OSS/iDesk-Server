@@ -20,6 +20,8 @@
 // This file is part of a modified version of rustdesk-server, distributed under
 // the AGPL-3.0 like the original.
 
+mod online;
+
 use crate::common::*;
 use crate::peer::*;
 use crate::policy;
@@ -685,6 +687,7 @@ pub struct RendezvousServer {
     punches: Arc<std::sync::Mutex<Punches>>,
     relay_grants: Arc<std::sync::Mutex<RelayGrants>>,
     registration_locks: RegistrationLocks,
+    online_queries: Arc<online::OnlineQueries>,
     pm: PeerMap,
     tx: Sender,
     // Persistent TCP and WS handlers must see the same updates as the UDP loop.
@@ -776,6 +779,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         crate::common::validate_port(port, 3)?;
         init_trusted_proxies()?;
+        let online_queries = online::OnlineQueries::new(&get_arg("IDESK_ONLINE_QUERY_POLICY"))?;
         // Check the original database location before creating any identity files.
         let db = database_url()?;
         let (key, sk) = Self::get_server_sk(key, &db)?;
@@ -808,6 +812,7 @@ impl RendezvousServer {
             punches: Default::default(),
             relay_grants: Default::default(),
             registration_locks: Default::default(),
+            online_queries: Arc::new(online_queries),
             pm,
             tx: tx.clone(),
             legacy_relays: Default::default(),
@@ -1333,8 +1338,13 @@ impl RendezvousServer {
             peer.socket_addr = addr;
             peer.last_reg_time = Instant::now();
         }
-        policy::note_registration(&id, addr.ip());
+        self.note_registration(&id, addr.ip());
         register_pk_response::Result::OK
+    }
+
+    fn note_registration(&self, id: &str, ip: IpAddr) {
+        self.online_queries.registered(ip);
+        policy::note_registration(id, ip);
     }
 
     #[inline]
@@ -1346,6 +1356,7 @@ impl RendezvousServer {
         peer_ip: IpAddr,
         key: &mut ConnectionKey<'_>,
         transport: Transport,
+        bound: bool,
     ) -> TcpActivity {
         let ws = transport != Transport::Native;
         if let Some(payload) = msg_in.union {
@@ -1525,7 +1536,7 @@ impl RendezvousServer {
                     }
                     let mut response = RendezvousMessage::new();
                     response.set_online_response(OnlineResponse {
-                        states: self.online_states(request.peers).await.into(),
+                        states: self.online_states(peer_ip, bound, request.peers).await.into(),
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, response).await;
@@ -1557,7 +1568,7 @@ impl RendezvousServer {
                 }
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
-                policy::note_registration(&id, ip);
+                self.note_registration(&id, ip);
             }
             (request_pk, ip_change && old.reg_pk.0 <= 2)
         } else {
@@ -2097,8 +2108,13 @@ impl RendezvousServer {
         peers.len() <= MAX_ONLINE_PEERS && peers.iter().all(|id| id.len() <= MAX_PEER_ID_LEN)
     }
 
-    async fn online_states(&self, peers: Vec<String>) -> BytesMut {
+    async fn online_states(&self, ip: IpAddr, bound: bool, peers: Vec<String>) -> BytesMut {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
+        // A denied lookup has the same framing as an offline address book.
+        // Neither TLS nor knowing the server public key authenticates a client.
+        if !self.online_queries.allow(ip, bound, peers.len()) {
+            return states;
+        }
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
                 let online = peer.read().await.endpoint().is_some();
@@ -2118,12 +2134,13 @@ impl RendezvousServer {
     async fn handle_online_request(
         &mut self,
         stream: &mut FramedStream,
+        ip: IpAddr,
         peers: Vec<String>,
     ) -> ResultType<()> {
         if !Self::valid_online_request(&peers) {
             return Ok(());
         }
-        let states = self.online_states(peers).await;
+        let states = self.online_states(ip, false, peers).await;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_response(OnlineResponse {
             states: states.into(),
@@ -2600,7 +2617,7 @@ impl RendezvousServer {
                             stream.send(&msg_out).await.ok();
                         }
                         Some(rendezvous_message::Union::OnlineRequest(or)) => {
-                            allow_err!(rs.handle_online_request(&mut stream, or.peers).await);
+                            allow_err!(rs.handle_online_request(&mut stream, addr.ip(), or.peers).await);
                         }
                         _ => {}
                     }
@@ -2766,7 +2783,7 @@ impl RendezvousServer {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
                         let activity = self.handle_tcp(
-                            message, &mut sink, connection.addr, peer_ip, &mut connection_key, transport,
+                            message, &mut sink, connection.addr, peer_ip, &mut connection_key, transport, bound.is_some(),
                         ).await;
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
@@ -2826,7 +2843,7 @@ impl RendezvousServer {
                     stream.last_seen = Instant::now();
                     // A stream registers once; its heartbeats keep the
                     // policy's address match fresh, as UDP RegisterPeer does.
-                    policy::note_registration(id, stream.connection.addr.ip());
+                    self.note_registration(id, stream.connection.addr.ip());
                     return true;
                 }
             }

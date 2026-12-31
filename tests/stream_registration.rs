@@ -891,6 +891,76 @@ async fn udp_exchange(udp: &UdpSocket, port: u16, msg: RendezvousMessage) -> Opt
     }
 }
 
+fn online_request(id: &str, count: usize) -> RendezvousMessage {
+    let mut msg = RendezvousMessage::new();
+    msg.set_online_request(OnlineRequest {
+        peers: vec![id.to_owned(); count],
+        ..Default::default()
+    });
+    msg
+}
+
+async fn nat_online(server: &Server, host: std::net::IpAddr, id: &str) -> Vec<u8> {
+    let stream = TcpStream::connect((host, server.port - 1)).await.unwrap();
+    let mut framed = Framed::new(stream, BytesCodec::new());
+    framed.send(Bytes::from(online_request(id, 9).write_to_bytes().unwrap())).await.unwrap();
+    let bytes = timeout(Duration::from_secs(3), framed.next()).await.unwrap().unwrap().unwrap();
+    RendezvousMessage::parse_from_bytes(&bytes).unwrap().online_response().states.to_vec()
+}
+
+#[tokio::test]
+async fn strict_online_queries_need_a_registered_source_across_all_listeners() {
+    let server = Server::start_with(
+        "127.0.0.0/8,::1/128", &[], &[("IDESK_ONLINE_QUERY_POLICY", "registered")],
+    ).await;
+    let id = "123456783";
+    let mut target = server.ws_ip("192.0.2.9").await;
+    register(&mut target, id).await;
+    assert_eq!(server.online(&[id]).await, vec![0]);
+    let mut known = server.ws_ip("::ffff:192.0.2.9").await;
+    send(&mut known, online_request(id, 9)).await;
+    assert_eq!(recv(&mut known).await.online_response().states.to_vec(), vec![255, 128]);
+
+    // An encrypted channel alone does not establish an authenticated device.
+    let mut native = Native::connect(&server, true).await;
+    native.send(online_request(id, 9)).await;
+    assert_eq!(native.recv().await.online_response().states.to_vec(), vec![0, 0]);
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let result = udp_exchange(&udp, server.port, registration("123456784", b"123456784")).await.unwrap();
+    assert_eq!(result.register_pk_response().result.enum_value(), Ok(register_pk_response::Result::OK));
+    let mut native = Native::connect(&server, false).await;
+    native.send(online_request(id, 9)).await;
+    assert_eq!(native.recv().await.online_response().states.to_vec(), vec![255, 128]);
+
+    // TCP loopback is the admin console on the NAT listener.
+    let host = local_ip_address::local_ip().unwrap();
+    assert!(!host.is_loopback());
+    assert_eq!(nat_online(&server, host, id).await, vec![0, 0]);
+    let mut enrolled = server.ws_ip(&host.to_string()).await;
+    register(&mut enrolled, "123456785").await;
+    assert_eq!(nat_online(&server, host, id).await, vec![255, 128]);
+}
+
+#[tokio::test]
+async fn online_budget_is_shared_by_tcp_and_ws_and_keeps_registered_streams_open() {
+    let server = Server::start().await;
+    let id = "123456786";
+    let mut device = server.ws_ip("127.0.0.1").await;
+    register(&mut device, id).await;
+    for _ in 0..12 {
+        send(&mut device, online_request(id, 2_000)).await;
+        assert_eq!(recv(&mut device).await.online_response().states.to_vec(), vec![255; 250]);
+    }
+    let mut native = Native::connect(&server, false).await;
+    native.send(online_request(id, 9)).await;
+    assert_eq!(native.recv().await.online_response().states.to_vec(), vec![0, 0]);
+    for _ in 0..2 {
+        send(&mut device, online_request(id, 9)).await;
+        assert_eq!(recv(&mut device).await.online_response().states.to_vec(), vec![0, 0]);
+    }
+    assert_eq!(server.online(&[id]).await, vec![128]);
+}
+
 #[tokio::test]
 async fn udp_registration_charges_the_ip_limit_once() {
     let server = Server::start_with("127.0.0.0/8", &[], &[("MAX_REGISTER_BURST_PER_IP", "1")]).await;
