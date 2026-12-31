@@ -93,28 +93,6 @@ jobs:
           IDESK_SERVER_TAG=validation docker compose config --format json |
             jq -e '[.services[].ports[] | .target] | sort == [21115,21116,21116,21117]'
 
-  # Attach a clean source tarball (including vendored libs/hbb_common) on GitHub Release.
-  source:
-    name: Source tarball
-    needs: test
-    if: github.event_name == 'release'
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Attach the source archive to the release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -eu
-          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
-          name="idesk-server-${TAG}-src"
-          prefix="idesk-server-${TAG}/"
-          git archive --format=tar --prefix="$prefix" HEAD | gzip -9n > "$name.tar.gz"
-          tar -tzf "$name.tar.gz" | grep -Fx "${prefix}libs/hbb_common/Cargo.toml"
-          gh release upload "$TAG" "$name.tar.gz" --clobber
-
   build:
     name: Build ${{ matrix.arch }}
     needs: test
