@@ -71,6 +71,7 @@ pub(crate) struct PeerInfo {
 
 pub(crate) struct Peer {
     pub(crate) stream: Option<Registration>,
+    pub(crate) udp_grant: crate::policy::device::Grant,
     // Only the last report for this registered endpoint, never persisted.
     pub(crate) relay_report: Option<Arc<crate::relay_pool::Report>>,
     pub(crate) socket_addr: SocketAddr,
@@ -88,6 +89,7 @@ impl Default for Peer {
     fn default() -> Self {
         Self {
             stream: None,
+            udp_grant: Default::default(),
             relay_report: None,
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
@@ -107,14 +109,18 @@ impl Peer {
         self.socket_addr.port() != 0 && self.last_reg_time.elapsed().as_secs() < 30
     }
 
-    pub(crate) fn endpoint(&self) -> Option<(SocketAddr, bool)> {
-        if let Some(stream) = self.stream.as_ref().filter(|s| s.alive()) {
-            return Some((stream.connection.addr, stream.connection.ws));
+    pub(crate) fn route(&self, id: &str) -> Option<(SocketAddr, Option<&Registration>)> {
+        if let Some(stream) = self.stream.as_ref().filter(|s| s.alive() && s.grant.current(id)) {
+            return Some((stream.connection.addr, Some(stream)));
         }
-        if self.udp_online() {
-            return Some((self.socket_addr, false));
+        if self.udp_online() && self.udp_grant.current(id) {
+            return Some((self.socket_addr, None));
         }
         None
+    }
+
+    pub(crate) fn endpoint(&self, id: &str) -> Option<(SocketAddr, bool)> {
+        self.route(id).map(|(addr, stream)| (addr, stream.is_some_and(|s| s.connection.ws)))
     }
 }
 
@@ -285,7 +291,7 @@ impl PeerMap {
         let mut online = false;
         if let Some(peer) = removed.as_ref() {
             let mut peer = peer.write().await;
-            online = peer.endpoint().is_some();
+            online = peer.endpoint(id).is_some();
             if let Some(registration) = peer.stream.take() {
                 registration.connection.close();
             }
@@ -589,6 +595,7 @@ mod tests {
         let (connection, _rx, _stop) =
             crate::stream_connection::Connection::new("192.0.2.1:5".parse().unwrap(), true);
         streamed.try_write().unwrap().stream = Some(Registration {
+            grant: Default::default(),
             connection,
             last_seen: ago(3600),
         });

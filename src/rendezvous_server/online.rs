@@ -170,6 +170,17 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_binds_one_query_without_granting_its_ip_or_resetting_the_budget() {
+        let ip = "203.0.113.15".parse().unwrap();
+        let queries = OnlineQueries::new("registered").unwrap();
+        for _ in 0..MAX_REQUESTS {
+            assert!(queries.allow(ip, true, 1));
+            assert!(!queries.allow(ip, false, 1));
+        }
+        assert!(!queries.allow(ip, true, 1));
+    }
+
+    #[test]
     fn full_shard_preserves_existing_budgets_and_recovers_when_idle() {
         let mut sources = Sources::default();
         let now = Instant::now();

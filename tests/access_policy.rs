@@ -8,6 +8,9 @@
 
 mod support;
 
+#[path = "support/device_registration.rs"]
+mod device_registration;
+
 use axum::{
     extract::Extension,
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -179,6 +182,8 @@ fn hbbs_command(dir: &std::path::Path, port: i32) -> Command {
         .env_remove("IDESK_SERVER_SECRET")
         .env_remove("IDESK_POLICY_INTERVAL")
         .env_remove("IDESK_POLICY_FAIL_CLOSED")
+        .env_remove("IDESK_REGISTER_AUTH_MODE")
+        .env_remove("IDESK_REGISTER_AUTH_BOOT")
         .env_remove("CORTENDESK_CONSOLE_URL")
         .env_remove("CORTENDESK_SERVER_SECRET")
         .env_remove("CORTENDESK_POLICY_INTERVAL");
@@ -376,7 +381,7 @@ async fn assert_refused(conn: &mut Conn, text: &str, failure: punch_hole_respons
             );
             assert_eq!(ph.failure.enum_value(), Ok(failure));
         }
-        other => panic!("expected a refusal, got {other:?}"),
+        _ => panic!("expected a refusal"),
     }
 }
 
@@ -387,7 +392,7 @@ async fn assert_relay_refused(conn: &mut Conn, text: &str) {
             "expected {text:?}, got {:?}",
             rr.refuse_reason
         ),
-        other => panic!("expected a relay refusal, got {other:?}"),
+        _ => panic!("expected a relay refusal"),
     }
 }
 
@@ -397,7 +402,7 @@ async fn assert_forwarded(conn: &mut Conn, target: &Peer) -> FetchLocalAddr {
     let msg = target.forwarded(3000).await;
     let fla = match msg.map(|m| m.union) {
         Some(Some(rendezvous_message::Union::FetchLocalAddr(fla))) => fla,
-        other => panic!("{} should have been asked for its local address, got {other:?}", target.id),
+        _ => panic!("{} should have been asked for its local address", target.id),
     };
     assert!(reply(conn, 300).await.is_none(), "the initiator must not be refused");
     // The device echoes this in its connection audit (issue #130).
@@ -778,7 +783,7 @@ async fn pending_initiator_is_refused_until_approved() {
         Some(Some(rendezvous_message::Union::RequestRelay(rr))) => {
             assert_eq!(rr.controlled_context.conn_audit_ref, "cd1/relay");
         }
-        other => panic!("expected the relay request at the target, got {other:?}"),
+        _ => panic!("expected the relay request at the target"),
     }
 }
 
@@ -1089,17 +1094,34 @@ async fn relay_round_trip(port: i32, controller: &mut Conn, answer: RelayRespons
     send(&mut responder, message).await;
     match reply(controller, 3000).await.and_then(|message| message.union) {
         Some(rendezvous_message::Union::RelayResponse(response)) => response,
-        other => panic!("expected a relay response, got {other:?}"),
+        _ => panic!("expected a relay response"),
     }
 }
 
-async fn assert_forced_relay(port: i32, key: &str, target: &Peer, expected: &str) {
+fn valid_relay_ticket(key: &str, uid: &str, uuid: &str, ticket: &str) -> bool {
+    use idesk_server::relay_ticket::{accepts, RelayTicketMode};
+    accepts(RelayTicketMode::Required, key, Some(uid), uuid, ticket, idesk_server::common::now())
+}
+
+fn offered_uuid(key: &str, uid: &str, ticket: &str) -> String {
+    let payload = ticket.split('.').nth(1).unwrap();
+    let bytes = base64::decode_config(payload, base64::URL_SAFE_NO_PAD).unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let uuid = claims["u"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+    assert!(valid_relay_ticket(key, uid, uuid, ticket));
+    uuid.to_owned()
+}
+
+async fn assert_forced_relay(port: i32, key: &str, target: &Peer, expected: &str, uid: &str) {
     let mut controller = punch_with_mode(port, key, &target.id, "", true).await;
     let message = target.forwarded(3000).await.expect("forced punch reaches the device");
     assert!(message.has_punch_hole());
     let punch = message.punch_hole();
     assert!(punch.force_relay);
     assert_eq!(punch.relay_server, expected);
+    // Legacy devices mint a fresh UUID even when a ticket was offered.
+    let _ = offered_uuid(key, uid, &punch.relay_ticket);
     let uuid = uuid::Uuid::new_v4().to_string();
     let mut answer = RelayResponse {
         socket_addr: punch.socket_addr.clone(),
@@ -1113,6 +1135,7 @@ async fn assert_forced_relay(port: i32, key: &str, target: &Peer, expected: &str
     assert!(received.refuse_reason.is_empty());
     assert_eq!(received.relay_server, expected);
     assert_eq!(received.uuid, uuid);
+    assert!(valid_relay_ticket(key, uid, &uuid, &received.relay_ticket));
 }
 
 #[tokio::test]
@@ -1147,8 +1170,10 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
         assert_relay_refused(&mut denied, NO_RELAY).await;
     }
     assert!(target.forwarded(300).await.is_none());
-    for address in [&addr_b, &addr_c, &addr_b] {
-        assert_forced_relay(port, &key, &target, address).await;
+    let b_uid = node_b["uid"].as_str().unwrap();
+    let c_uid = node_c["uid"].as_str().unwrap();
+    for (address, uid) in [(&addr_b, b_uid), (&addr_c, c_uid), (&addr_b, b_uid)] {
+        assert_forced_relay(port, &key, &target, address, uid).await;
     }
 
     // An explicit RequestRelay already names its relay and UUID. The real
@@ -1159,13 +1184,16 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     let request = message.request_relay();
     assert_eq!(request.relay_server, addr_b);
     assert_eq!(request.uuid, "5c8a1d9e-relay-test");
-    let ack = RelayResponse { socket_addr: request.socket_addr.clone(), ..Default::default() };
+    assert!(valid_relay_ticket(&key, b_uid, &request.uuid, &request.relay_ticket));
+    assert!(!valid_relay_ticket(&key, c_uid, &request.uuid, &request.relay_ticket));
+    let ack = RelayResponse {
+        socket_addr: request.socket_addr.clone(), relay_ticket: "untrusted".into(), ..Default::default()
+    };
     let received = relay_round_trip(port, &mut controller, ack).await;
     assert!(received.refuse_reason.is_empty() && received.uuid.is_empty() && received.relay_server.is_empty());
+    assert!(received.relay_ticket == request.relay_ticket);
 
     // The controller prefers C alone, but B has the lowest total RTT.
-    let b_uid = node_b["uid"].as_str().unwrap();
-    let c_uid = node_c["uid"].as_str().unwrap();
     let hints = |x, y| serde_json::json!({
         "schema": 1, "pool_version": 1,
         "samples": [[b_uid, x, true, 0], [c_uid, y, true, 0]]
@@ -1185,18 +1213,20 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     send(&mut controller, start).await;
     let offer = target.forwarded(3000).await.unwrap();
     assert_eq!(offer.punch_hole().relay_server, addr_b);
-    let original = uuid::Uuid::new_v4().to_string();
+    let original = offered_uuid(&key, b_uid, &offer.punch_hole().relay_ticket);
     let received = relay_round_trip(port, &mut controller, RelayResponse {
         socket_addr: offer.punch_hole().socket_addr.clone(), relay_server: addr_b.clone(),
-        uuid: original.clone(), ..Default::default()
+        uuid: original.clone(), relay_ticket: "untrusted".into(), ..Default::default()
     }).await;
     assert_eq!(received.relay_uid, b_uid);
     assert_eq!(received.uuid, original);
+    assert!(valid_relay_ticket(&key, b_uid, &original, &received.relay_ticket));
     let mut next = connect(port).await;
     let new_uuid = uuid::Uuid::new_v4().to_string();
     let mut retry = RendezvousMessage::new();
     retry.set_request_relay(RequestRelay {
         id: target.id.clone(), uuid: new_uuid.clone(), relay_server: addr_b.clone(),
+        relay_ticket: "untrusted".into(),
         relay_hints: serde_json::json!({
             "schema":1, "pool_version":1, "excluded_relays":[b_uid]
         }).to_string().into_bytes().into(), ..Default::default()
@@ -1207,12 +1237,14 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     assert!(forwarded.relay_hints.is_empty());
     assert_eq!(forwarded.uuid, new_uuid);
     assert_eq!(forwarded.relay_server, addr_c);
+    assert!(valid_relay_ticket(&key, c_uid, &new_uuid, &forwarded.relay_ticket));
     let confirmed = relay_round_trip(port, &mut next, RelayResponse {
         socket_addr: forwarded.socket_addr.clone(), ..Default::default()
     }).await;
     assert_eq!(confirmed.uuid, new_uuid);
     assert_eq!(confirmed.relay_uid, c_uid);
     assert_eq!(confirmed.relay_server, addr_c);
+    assert!(confirmed.relay_ticket == forwarded.relay_ticket);
 
     set_policy(&console, serde_json::json!({
         "mode": "open", "relay_pool": {"schema": 1, "version": 2, "nodes": [node_c]}
@@ -1220,7 +1252,16 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     wait_for_relays(port, &addr_c).await;
     let mut removed = request_relay_at(port, &target.id, "", &addr_b).await;
     assert_relay_refused(&mut removed, NO_RELAY).await;
-    assert_forced_relay(port, &key, &target, &addr_c).await;
+    assert_forced_relay(port, &key, &target, &addr_c, c_uid).await;
+    let mut local = punch(port, &key, &target.id, "").await;
+    let fetch = assert_forwarded(&mut local, &target).await;
+    assert_eq!(fetch.relay_server, addr_c);
+    let uuid = offered_uuid(&key, c_uid, &fetch.relay_ticket);
+    let response = relay_round_trip(port, &mut local, RelayResponse {
+        socket_addr: fetch.socket_addr, relay_server: addr_c.clone(),
+        uuid: uuid.clone(), ..Default::default()
+    }).await;
+    assert!(valid_relay_ticket(&key, c_uid, &uuid, &response.relay_ticket));
 
     set_policy(&console, serde_json::json!({
         "mode": "open", "relay_pool": {"schema": 1, "version": 3, "nodes": []}
@@ -1229,7 +1270,8 @@ async fn managed_relays_rotate_on_forced_punch_and_stop_routing_removed_nodes() 
     let mut forced = punch_with_mode(port, &key, &target.id, "", true).await;
     assert_refused(&mut forced, NO_RELAY, punch_hole_response::Failure::OFFLINE).await;
     let mut direct = punch(port, &key, &target.id, "").await;
-    assert!(assert_forwarded(&mut direct, &target).await.relay_server.is_empty());
+    let fetch = assert_forwarded(&mut direct, &target).await;
+    assert!(fetch.relay_server.is_empty() && fetch.relay_ticket.is_empty());
 }
 
 /// The LAN address a peer gives when asked for its local address reaches the
@@ -1264,7 +1306,7 @@ async fn lan_address_is_reported_to_the_console() {
             Some(Some(rendezvous_message::Union::PunchHoleResponse(ph))) => {
                 assert!(ph.is_local(), "the initiator gets the local address");
             }
-            other => panic!("expected the local address, got {other:?}"),
+            _ => panic!("expected the local address"),
         }
         sleep(Duration::from_millis(1500)).await;
     }
@@ -1326,7 +1368,7 @@ async fn lan_address_over_websocket_ignores_forwarded_headers() {
         Some(Some(rendezvous_message::Union::PunchHoleResponse(ph))) => {
             assert!(ph.is_local(), "the initiator gets the local address");
         }
-        other => panic!("expected the local address, got {other:?}"),
+        _ => panic!("expected the local address"),
     }
 
     let mut all = vec![];
@@ -1422,7 +1464,7 @@ async fn ws_punch_refused(port: i32, xff: &str, key: &str, target: &str) {
         Some(Some(rendezvous_message::Union::PunchHoleResponse(ph))) => {
             assert!(ph.other_failure.contains(DENY_INCOMING_ONLY), "got {:?}", ph.other_failure)
         }
-        other => panic!("expected a refusal, got {other:?}"),
+        _ => panic!("expected a refusal"),
     }
     let mut ws = ws_via_proxy(port, xff).await;
     let mut msg = RendezvousMessage::new();
@@ -1436,7 +1478,7 @@ async fn ws_punch_refused(port: i32, xff: &str, key: &str, target: &str) {
         Some(Some(rendezvous_message::Union::RelayResponse(rr))) => {
             assert!(rr.refuse_reason.contains(DENY_INCOMING_ONLY), "got {:?}", rr.refuse_reason)
         }
-        other => panic!("expected a relay refusal, got {other:?}"),
+        _ => panic!("expected a relay refusal"),
     }
 }
 
@@ -1472,7 +1514,7 @@ async fn incoming_only_is_enforced_for_websocket_clients_behind_a_proxy() {
     ws_send(&mut ws, msg).await;
     let ph = match ws_reply(&mut kiosk, 3000).await.map(|m| m.union) {
         Some(Some(rendezvous_message::Union::PunchHole(ph))) => ph,
-        other => panic!("kiosk should get the punch hole, got {other:?}"),
+        _ => panic!("kiosk should get the punch hole"),
     };
     assert_eq!(ph.controlled_context.conn_audit_ref, "cd1/punch");
     assert_eq!(AddrMangle::decode(&ph.socket_addr).ip().to_string(), "198.51.100.20");
@@ -1482,7 +1524,7 @@ async fn incoming_only_is_enforced_for_websocket_clients_behind_a_proxy() {
     while tokio::time::Instant::now() < until {
         for ws in [&mut kiosk, &mut desk] {
             let m = ws_reply(ws, 1000).await;
-            assert!(m.is_none(), "unexpected {m:?}");
+            assert!(m.is_none(), "unexpected signalling reply");
         }
     }
     ws_punch_refused(PORT_WS_PROXY, "198.51.100.10", &key, "wsp-desk").await;

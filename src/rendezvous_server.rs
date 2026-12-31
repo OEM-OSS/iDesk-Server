@@ -27,6 +27,7 @@ use crate::peer::*;
 use crate::policy;
 use crate::punch::{self, Punches};
 use crate::relay_pool::{same_endpoint, RelayPool, Report as RelayReport, Route as RelayRoute, NO_RELAY};
+use crate::relay_ticket;
 use crate::webrtc_signal::{self, Routes};
 use crate::common::admission::{retry_accept, Permit, Quota};
 use crate::stream_connection::{
@@ -285,16 +286,21 @@ impl Transport {
 #[derive(Clone)]
 enum RelayAttempt {
     Punch(RelayRoute),
-    Requested { route: RelayRoute, address: String },
-    // The callee mints the UUID on a punch; the controller mints it on retry.
-    Selected { route: RelayRoute, address: String, uuid: Option<String> },
+    Selected { route: RelayRoute, address: String },
+    Requested {
+        route: RelayRoute,
+        address: String,
+        uid: Option<String>,
+        selected_uuid: Option<String>,
+        ticket: String,
+    },
 }
 
 impl RelayAttempt {
     fn punch(route: RelayRoute, hints: Option<&RelayReport>, managed_selection: Option<&str>) -> Self {
         match managed_selection {
             Some(address) if hints.is_some() => Self::Selected {
-                route, address: address.to_owned(), uuid: None,
+                route, address: address.to_owned(),
             },
             _ => Self::Punch(route),
         }
@@ -334,7 +340,8 @@ impl Controller {
         if self.pending.len() >= usize::from(MAX_PENDING_REPLIES) {
             return false;
         }
-        if let RelayAttempt::Selected { address, .. } = &attempt {
+        if let RelayAttempt::Selected { address, .. }
+        | RelayAttempt::Requested { address, selected_uuid: Some(_), .. } = &attempt {
             if !address.is_empty() {
                 // Refresh repeat selections, including equivalent spellings.
                 self.issued_relays.retain(|old| !same_endpoint(old, address));
@@ -367,14 +374,14 @@ impl Controller {
                 continue;
             }
             let rank = match &row.attempt {
-                RelayAttempt::Requested { .. } | RelayAttempt::Selected { uuid: Some(_), .. } => {
+                RelayAttempt::Requested { .. } => {
                     match ack {
                         Some(true) => 3,
                         Some(false) if !pool.managed() => 1,
                         _ => continue,
                     }
                 }
-                RelayAttempt::Selected { route, address: selected, uuid: None } => {
+                RelayAttempt::Selected { route, address: selected } => {
                     if ack == Some(true) { continue; }
                     let same = same_endpoint(selected, address);
                     let selected_uid = pool.uid(*route, selected);
@@ -779,6 +786,7 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         crate::common::validate_port(port, 3)?;
         init_trusted_proxies()?;
+        policy::device::configure()?;
         let online_queries = online::OnlineQueries::new(&get_arg("IDESK_ONLINE_QUERY_POLICY"))?;
         // Check the original database location before creating any identity files.
         let db = database_url()?;
@@ -1244,6 +1252,9 @@ impl RendezvousServer {
         connection: Option<&Connection>,
     ) -> register_pk_response::Result {
         let id = rk.id;
+        let Some(grant) = policy::device::register(&id, &rk.uuid, &rk.device_ticket) else {
+            return register_pk_response::Result::NOT_DEPLOYED;
+        };
         // Keep the socket address for replies. A dual-stack UDP socket can
         // receive the same IPv4 client as TCP under an IPv4-mapped address.
         let client_ip = norm_ip(addr.ip());
@@ -1307,6 +1318,10 @@ impl RendezvousServer {
                 );
             }
         }
+        // The policy may have changed while waiting for the identity lookup.
+        if !grant.current(&id) {
+            return register_pk_response::Result::NOT_DEPLOYED;
+        }
         if changed {
             let result = self
                 .pm
@@ -1317,6 +1332,9 @@ impl RendezvousServer {
             }
         }
         let mut peer = peer.write().await;
+        if !grant.current(&id) {
+            return register_pk_response::Result::NOT_DEPLOYED;
+        }
         if let Some(connection) = connection {
             if connection.is_closed() {
                 return register_pk_response::Result::SERVER_ERROR;
@@ -1328,6 +1346,7 @@ impl RendezvousServer {
             }
             peer.relay_report = None;
             peer.stream = Some(Registration {
+                grant,
                 connection: connection.clone(),
                 last_seen: Instant::now(),
             });
@@ -1335,6 +1354,7 @@ impl RendezvousServer {
             if peer.stream.is_none() && peer.socket_addr != addr {
                 peer.relay_report = None;
             }
+            peer.udp_grant = grant;
             peer.socket_addr = addr;
             peer.last_reg_time = Instant::now();
         }
@@ -1459,14 +1479,13 @@ impl RendezvousServer {
                         rr.clear_pk();
                     }
                     let mut msg_out = RendezvousMessage::new();
-                    rr.relay_uid.clear();
-                    if self.relay_pool.managed() {
-                        if let Some(refusal) = Self::check_relay_reply(&self.relay_pool, Some(attempt), &mut rr)
-                        {
-                            Self::send_to_shared(&controller, refusal);
-                            return TcpActivity::Complete;
-                        }
-                    } else if !rr.relay_server.is_empty() {
+                    if let Some(refusal) = Self::check_relay_reply(
+                        &self.relay_pool, attempt, &mut rr, self.inner.sk.as_ref(),
+                    ) {
+                        Self::send_to_shared(&controller, refusal);
+                        return TcpActivity::Complete;
+                    }
+                    if !self.relay_pool.managed() && !rr.relay_server.is_empty() {
                         if self.is_lan(addr_b) {
                             // https://github.com/rustdesk/rustdesk-server/issues/24
                             rr.relay_server = self.inner.local_ip.clone();
@@ -1536,7 +1555,7 @@ impl RendezvousServer {
                     }
                     let mut response = RendezvousMessage::new();
                     response.set_online_response(OnlineResponse {
-                        states: self.online_states(peer_ip, bound, request.peers).await.into(),
+                        states: self.online_states(peer_ip, bound, request).await.into(),
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, response).await;
@@ -1559,7 +1578,9 @@ impl RendezvousServer {
             let mut old = old.write().await;
             let ip = norm_ip(socket_addr.ip());
             let ip_change = old.socket_addr.port() != 0 && ip != norm_ip(old.socket_addr.ip());
-            let request_pk = ip_change || !can_refresh_udp(&old);
+            let request_pk = ip_change || !can_refresh_udp(&old)
+                || !old.udp_grant.current(&id)
+                || (old.udp_grant.bound() && old.socket_addr != socket_addr);
             if !request_pk {
                 if old.stream.is_none() {
                     old.relay_report = if old.socket_addr == socket_addr {
@@ -1776,7 +1797,7 @@ impl RendezvousServer {
         if let Some(peer) = target {
             let (endpoint, report) = {
                 let peer = peer.read().await;
-                (peer.endpoint(), peer.relay_report.clone())
+                (peer.endpoint(&id), peer.relay_report.clone())
             };
             if endpoint.is_none() {
                 let mut msg_out = RendezvousMessage::new();
@@ -1828,7 +1849,8 @@ impl RendezvousServer {
                 self.relay_pool.select(route, hints.as_ref(), report.as_deref())
             };
             let attempt = RelayAttempt::punch(route, hints.as_ref(), managed_selection.as_deref());
-            let relay_server = match managed_selection {
+            let managed = managed_selection.is_some();
+            let mut relay_server = match managed_selection {
                 Some(address) if address.is_empty() && needs_relay => {
                     return Ok((Self::no_relay(), None));
                 }
@@ -1844,6 +1866,26 @@ impl RendezvousServer {
                 // Only legacy deployments can map it to hbbs's local IP.
                 None if relay_forced && peer_is_lan => self.inner.local_ip.clone(),
                 None => self.get_relay_server(addr.ip(), peer_addr.ip()),
+            };
+            let uid = if managed && !relay_server.is_empty() {
+                match self.relay_pool.uid(route, &relay_server) {
+                    Some(uid) => uid,
+                    None if needs_relay => return Ok((Self::no_relay(), None)),
+                    None => {
+                        // A removed route cannot become an unsigned legacy fallback.
+                        relay_server.clear();
+                        String::new()
+                    }
+                }
+            } else {
+                String::new()
+            };
+            let relay_ticket = if relay_server.is_empty() {
+                String::new()
+            } else {
+                self.inner.sk.as_ref().and_then(|sk| {
+                    relay_ticket::issue(sk, &uuid::Uuid::new_v4().to_string(), &uid, now())
+                }).unwrap_or_default()
             };
             let grant = (!key.is_empty() && ph.licence_key == key)
                 .then(|| RelayGrant {
@@ -1862,6 +1904,7 @@ impl RendezvousServer {
                 msg_out.set_fetch_local_addr(FetchLocalAddr {
                     socket_addr,
                     relay_server,
+                    relay_ticket,
                     controlled_context: Self::audit_context("lan"),
                     socket_addr_v6,
                     ..Default::default()
@@ -1890,6 +1933,7 @@ impl RendezvousServer {
                     // A WebSocket transport alone must not force TURN.
                     force_relay: ph.force_relay,
                     relay_server,
+                    relay_ticket,
                     controlled_context: Self::audit_context(path),
                     webrtc_sdp_offer,
                     udp_port,
@@ -1984,7 +2028,7 @@ impl RendezvousServer {
         }
         match attempt {
             RelayAttempt::Punch(route) if pool.allows(*route, &address) => address,
-            RelayAttempt::Selected { route, address: selected, uuid: None } => {
+            RelayAttempt::Selected { route, address: selected } => {
                 if same_endpoint(selected, &address) && pool.allows(*route, selected) {
                     selected.clone()
                 } else {
@@ -2005,33 +2049,37 @@ impl RendezvousServer {
         let peer = self.pm.get_in_memory(&request.id).await.ok_or(OFFLINE)?;
         let ((target_addr, peer_ws), report) = {
             let peer = peer.read().await;
-            (peer.endpoint().ok_or(OFFLINE)?, peer.relay_report.clone())
+            (peer.endpoint(&request.id).ok_or(OFFLINE)?, peer.relay_report.clone())
         };
-        let route = transport.relay_route(&request.token, peer_ws);
+        let mut route = transport.relay_route(&request.token, peer_ws);
         let mut controllers = self.tcp_punch.lock().await;
         let controller = controllers.get_mut(&try_into_v4(addr)).ok_or("Relay request expired")?;
-        let mut address = request.relay_server.clone();
-        let attempt = if !self.relay_pool.managed() {
-            RelayAttempt::Requested { route, address: String::new() }
-        } else if request.relay_hints.is_empty() {
-            if !self.relay_pool.allows(route, &address) {
-                return Err(NO_RELAY);
-            }
-            RelayAttempt::Requested { route, address }
-        } else {
+        let managed = self.relay_pool.managed();
+        let negotiated = managed && !request.relay_hints.is_empty();
+        if negotiated {
             let hints = RelayReport::parse(&request.relay_hints).ok_or(NO_RELAY)?;
-            let route = hints.mapped_route(route);
+            route = hints.mapped_route(route);
             // Keep the address already announced by the device on the first
             // fallback. A retry is a new allocation, never a one-leg redirect.
             if hints.retry() {
-                address = self.relay_pool.select(route, Some(&hints), report.as_deref())
+                request.relay_server = self.relay_pool.select(route, Some(&hints), report.as_deref())
                     .filter(|s| !s.is_empty()).ok_or(NO_RELAY)?;
             }
-            if !self.relay_pool.allows(route, &address) {
-                return Err(NO_RELAY);
-            }
-            request.relay_server = address.clone();
-            RelayAttempt::Selected { route, address, uuid: Some(request.uuid.clone()) }
+        }
+        let uid = if managed {
+            Some(self.relay_pool.uid(route, &request.relay_server).ok_or(NO_RELAY)?)
+        } else {
+            None
+        };
+        request.relay_ticket = self.inner.sk.as_ref().and_then(|sk| {
+            relay_ticket::issue(sk, &request.uuid, uid.as_deref().unwrap_or_default(), now())
+        }).unwrap_or_default();
+        let attempt = RelayAttempt::Requested {
+            route,
+            address: if managed { request.relay_server.clone() } else { String::new() },
+            uid,
+            selected_uuid: negotiated.then(|| request.uuid.clone()),
+            ticket: request.relay_ticket.clone(),
         };
         if !controller.remember(&request.id, target_addr.ip(), attempt) {
             return Err(NO_RELAY);
@@ -2043,36 +2091,48 @@ impl RendezvousServer {
     // negotiated request can consume our selected address and UUID instead.
     fn check_relay_reply(
         pool: &RelayPool,
-        attempt: Option<RelayAttempt>,
+        attempt: RelayAttempt,
         reply: &mut RelayResponse,
+        sk: Option<&sign::SecretKey>,
     ) -> Option<RendezvousMessage> {
-        match attempt {
-            Some(RelayAttempt::Selected { route, address, uuid }) => {
-                let uid = pool.uid(route, &address);
-                if let Some(uuid) = uuid {
-                    if !reply.uuid.is_empty() || !reply.relay_server.is_empty() || uid.is_none() {
+        // Neither peer is an issuer. Replace even a well-formed incoming ticket.
+        reply.relay_uid.clear();
+        reply.relay_ticket.clear();
+        let uid = match attempt {
+            RelayAttempt::Requested { route, address, uid, selected_uuid, ticket } => {
+                if reply.uuid.is_empty() && reply.relay_server.is_empty() {
+                    if pool.managed() && (uid.is_none() || uid != pool.uid(route, &address)) {
                         return Some(Self::relay_refusal(NO_RELAY));
                     }
-                    reply.uuid = uuid;
-                    reply.relay_server = address;
-                } else if reply.uuid.is_empty() || uid.is_none()
-                    || !same_endpoint(&address, &reply.relay_server)
-                {
-                    return Some(Self::no_relay());
+                    if let Some(uuid) = selected_uuid {
+                        reply.uuid = uuid;
+                        reply.relay_server = address;
+                        reply.relay_uid = uid.unwrap_or_default();
+                    }
+                    reply.relay_ticket = ticket;
+                    return None;
                 }
-                reply.relay_uid = uid.unwrap_or_default();
-            }
-            Some(RelayAttempt::Requested { route, address }) => {
-                if !reply.uuid.is_empty()
-                    || !reply.relay_server.is_empty()
-                    || !pool.allows(route, &address)
-                {
+                if pool.managed() {
                     return Some(Self::relay_refusal(NO_RELAY));
                 }
+                String::new()
             }
-            Some(RelayAttempt::Punch(route)) if pool.allows(route, &reply.relay_server) => {}
-            _ => return Some(Self::no_relay()),
-        }
+            RelayAttempt::Selected { route, address } => {
+                let Some(uid) = pool.uid(route, &address) else { return Some(Self::no_relay()) };
+                if reply.uuid.is_empty() || !same_endpoint(&address, &reply.relay_server) {
+                    return Some(Self::no_relay());
+                }
+                reply.relay_uid = uid.clone();
+                uid
+            }
+            RelayAttempt::Punch(route) if pool.managed() => {
+                let Some(uid) = pool.uid(route, &reply.relay_server) else { return Some(Self::no_relay()) };
+                uid
+            }
+            RelayAttempt::Punch(_) => String::new(),
+        };
+        reply.relay_ticket = sk.and_then(|sk| relay_ticket::issue(sk, &reply.uuid, &uid, now()))
+            .unwrap_or_default();
         None
     }
 
@@ -2108,16 +2168,34 @@ impl RendezvousServer {
         peers.len() <= MAX_ONLINE_PEERS && peers.iter().all(|id| id.len() <= MAX_PEER_ID_LEN)
     }
 
-    async fn online_states(&self, ip: IpAddr, bound: bool, peers: Vec<String>) -> BytesMut {
+    async fn online_states(&self, ip: IpAddr, bound: bool, request: OnlineRequest) -> BytesMut {
+        let peers = request.peers;
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
-        // A denied lookup has the same framing as an offline address book.
-        // Neither TLS nor knowing the server public key authenticates a client.
-        if !self.online_queries.allow(ip, bound, peers.len()) {
+        let proof = if request.device_ticket.is_empty() {
+            None
+        } else {
+            let Some(proof) = policy::device::online(&request.id, &request.device_ticket) else {
+                return states;
+            };
+            Some(proof)
+        };
+        // Charge the same IP and ID quotas before any database lookup.
+        if !self.online_queries.allow(ip, bound || proof.is_some(), peers.len()) {
             return states;
+        }
+        if let Some(proof) = proof {
+            let uuid = match self.pm.get(&request.id).await {
+                Ok(Some(peer)) => Some(peer.read().await.uuid.clone()),
+                Ok(None) => None,
+                Err(_) => return states,
+            };
+            if !proof.matches(&request.id, uuid.as_deref()) {
+                return states;
+            }
         }
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let online = peer.read().await.endpoint().is_some();
+                let online = peer.read().await.endpoint(peer_id).is_some();
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
@@ -2135,12 +2213,12 @@ impl RendezvousServer {
         &mut self,
         stream: &mut FramedStream,
         ip: IpAddr,
-        peers: Vec<String>,
+        request: OnlineRequest,
     ) -> ResultType<()> {
-        if !Self::valid_online_request(&peers) {
+        if !Self::valid_online_request(&request.peers) {
             return Ok(());
         }
-        let states = self.online_states(ip, false, peers).await;
+        let states = self.online_states(ip, false, request).await;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_response(OnlineResponse {
             states: states.into(),
@@ -2158,23 +2236,17 @@ impl RendezvousServer {
             .await
             .ok_or_else(|| anyhow!("peer is unavailable"))?;
         let peer = peer.read().await;
-        let stream = peer
-            .stream
-            .as_ref()
-            .filter(|s| s.alive())
-            .map(|s| s.connection.clone());
-        let endpoint = peer.endpoint();
-        drop(peer);
-        if !endpoint.is_some_and(|(addr, _)| punch::same_host(target_ip, addr.ip())) {
+        let Some((addr, stream)) = peer.route(id) else {
+            bail!("peer is offline");
+        };
+        if !punch::same_host(target_ip, addr.ip()) {
             bail!("signalling target changed");
         }
-        if let Some(connection) = stream {
-            connection.send(msg.write_to_bytes()?)
-        } else if let Some((addr, _)) = endpoint {
+        if let Some(stream) = stream {
+            stream.connection.send(msg.write_to_bytes()?)
+        } else {
             self.tx.send(Data::Msg(msg.into(), addr))?;
             Ok(())
-        } else {
-            bail!("peer is offline")
         }
     }
 
@@ -2617,7 +2689,7 @@ impl RendezvousServer {
                             stream.send(&msg_out).await.ok();
                         }
                         Some(rendezvous_message::Union::OnlineRequest(or)) => {
-                            allow_err!(rs.handle_online_request(&mut stream, addr.ip(), or.peers).await);
+                            allow_err!(rs.handle_online_request(&mut stream, addr.ip(), or).await);
                         }
                         _ => {}
                     }
@@ -2719,6 +2791,7 @@ impl RendezvousServer {
         let mut sink = Some(Sink::Queued(connection.clone()));
         let mut connection_key = ConnectionKey { expected: key, verified: false };
         let mut bound: Option<String> = None;
+        let mut binding = policy::device::Grant::default();
         let mut decrypt: Option<Encrypt> = None;
         let mut last_received = Instant::now();
         let mut heartbeat = interval(HEARTBEAT_INTERVAL);
@@ -2734,7 +2807,10 @@ impl RendezvousServer {
                         bail!("signalling receive timeout");
                     }
                     _ = heartbeat.tick() => {
-                        if bound.is_some() { writer.write(Vec::new()).await?; }
+                        if let Some(id) = bound.as_deref() {
+                            if !binding.current(id) { break; }
+                            writer.write(Vec::new()).await?;
+                        }
                     }
                     received = reader.next() => {
                         let mut bytes = match received? { Some(bytes) => bytes, None => break };
@@ -2751,6 +2827,11 @@ impl RendezvousServer {
                             continue;
                         }
                         let message = RendezvousMessage::parse_from_bytes(&bytes)?;
+                        if bound.as_deref().is_some_and(|id| !binding.current(id))
+                            && !matches!(message.union.as_ref(), Some(rendezvous_message::Union::RegisterPk(_)))
+                        {
+                            break;
+                        }
                         if let Some(secret) = exchange_sk.take() {
                             if let Some(reply) = Self::key_exchange_reply(&message, &secret) {
                                 let cipher = reply?;
@@ -2787,9 +2868,11 @@ impl RendezvousServer {
                         ).await;
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
-                                if peer.read().await.stream.as_ref().map(|s| s.connection.id) == Some(connection.id) {
+                                let peer = peer.read().await;
+                                if let Some(stream) = peer.stream.as_ref().filter(|s| s.connection.id == connection.id) {
                                     log::debug!("Registered stream, ws={ws}");
                                     bound = Some(id.clone());
+                                    binding = stream.grant;
                                 }
                             }
                         }
@@ -2839,7 +2922,7 @@ impl RendezvousServer {
         if let Some(peer) = self.pm.get_in_memory(id).await {
             let mut peer = peer.write().await;
             if let Some(stream) = peer.stream.as_mut() {
-                if stream.connection.id == connection_id && !stream.connection.is_closed() {
+                if stream.connection.id == connection_id && !stream.connection.is_closed() && stream.grant.current(id) {
                     stream.last_seen = Instant::now();
                     // A stream registers once; its heartbeats keep the
                     // policy's address match fresh, as UDP RegisterPeer does.
@@ -3717,7 +3800,7 @@ mod tests {
         }
         assert!(!controller.remember("extra", ip, RelayAttempt::Punch(RelayRoute::Native)));
         assert!(!controller.remember("extra", ip, RelayAttempt::Selected {
-            route: RelayRoute::Native, address: "never-sent.example".into(), uuid: None,
+            route: RelayRoute::Native, address: "never-sent.example".into(),
         }));
         assert!(controller.issued_relays.is_empty());
         for ack in [None, Some(false), Some(true)] {
@@ -3759,7 +3842,7 @@ mod tests {
         let managed = pool.select(route, Some(&hints), None);
         assert!(matches!(
             RelayAttempt::punch(route, Some(&hints), managed.as_deref()),
-            RelayAttempt::Selected { address, uuid: None, .. } if address.is_empty()
+            RelayAttempt::Selected { address, .. } if address.is_empty()
         ));
         assert!(matches!(
             RelayAttempt::punch(route, None, managed.as_deref()),
@@ -3792,7 +3875,7 @@ mod tests {
             };
             for (id, address) in [(punch.id, punch.relay_server), (local.id, local.relay_server)] {
                 assert!(controller.remember(&id, ip, RelayAttempt::Selected {
-                    route: RelayRoute::Native, address: selected.into(), uuid: None,
+                    route: RelayRoute::Native, address: selected.into(),
                 }));
                 assert!(controller.claim(pool, ip, &id, &address, Some(true)).is_none());
                 assert!(controller.claim(pool, ip, &id, &address, Some(false)).is_none());
@@ -3874,8 +3957,9 @@ mod tests {
         let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         let mut issue = |address: String| {
-            assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route: RelayRoute::Native, address, uuid: Some("retry".into()),
+            assert!(controller.remember("target", ip, RelayAttempt::Requested {
+                route: RelayRoute::Native, address, selected_uuid: Some("retry".into()),
+                uid: None, ticket: String::new(),
             }));
             assert!(controller.claim(&pool, ip, "target", "", Some(true)).is_some());
             assert!(controller.issued_relays.len() <= MAX_ISSUED_RELAYS);
@@ -3890,7 +3974,7 @@ mod tests {
         assert!(!controller.issued_relays.iter().any(|s| same_endpoint(s, "relay1.example")));
         assert!(controller.issued_relays.iter().any(|s| same_endpoint(s, "relay2.example")));
         assert!(controller.remember("target", ip, RelayAttempt::Selected {
-            route: RelayRoute::Native, address: "b.example:21117".into(), uuid: None,
+            route: RelayRoute::Native, address: "b.example:21117".into(),
         }));
         assert!(controller.claim(&pool, ip, "target", "relay0.example", None).is_none());
         assert!(controller.claim(&pool, ip, "target", "b.example", None).is_some());
@@ -3904,7 +3988,7 @@ mod tests {
         let ip = "192.0.2.20".parse().unwrap();
         // A is still active even when this connection has only ever issued B.
         assert!(controller.remember("target", ip, RelayAttempt::Selected {
-            route: RelayRoute::Native, address: "b.example:21117".into(), uuid: None,
+            route: RelayRoute::Native, address: "b.example:21117".into(),
         }));
         assert!(controller.claim(&pool, ip, "target", "A.EXAMPLE.", None).is_none());
         assert_eq!(controller.pending.len(), 1);
@@ -3912,7 +3996,7 @@ mod tests {
         for reply in [None, Some(false)] {
             for address in ["a.example:21117", "b.example:21117"] {
                 assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                    route: RelayRoute::Native, address: address.into(), uuid: None,
+                    route: RelayRoute::Native, address: address.into(),
                 }));
             }
             assert!(controller.claim(&pool, ip, "target", "a.example", reply).is_some());
@@ -3932,7 +4016,7 @@ mod tests {
         let route = RelayRoute::Native;
         for address in ["a.example:21117", "b.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route, address: address.into(), uuid: None,
+                route, address: address.into(),
             }));
         }
         let (_, first) = controller.claim(&pool, ip, "target", "a.example", None).unwrap();
@@ -3954,7 +4038,7 @@ mod tests {
         let (other, _rx, _stop) = Connection::new("192.0.2.1:1235".parse().unwrap(), false);
         let mut fresh = Controller::new(other);
         assert!(fresh.remember("target", ip, RelayAttempt::Selected {
-            route, address: "b.example:21117".into(), uuid: None,
+            route, address: "b.example:21117".into(),
         }));
         let (_, attempt) = fresh.claim(&pool, ip, "target", "a.example", None).unwrap();
         assert!(RendezvousServer::direct_fallback(&pool, &attempt, "a.example".into()).is_empty());
@@ -3979,7 +4063,7 @@ mod tests {
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["b.example:21117", "a.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route: RelayRoute::Native, address: address.into(), uuid: None,
+                route: RelayRoute::Native, address: address.into(),
             }));
         }
         assert!(controller.remember("target", ip, RelayAttempt::Punch(RelayRoute::Native)));
@@ -4001,7 +4085,7 @@ mod tests {
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["a.example:21117", "b.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route: RelayRoute::Native, address: address.into(), uuid: None,
+                route: RelayRoute::Native, address: address.into(),
             }));
         }
         let (_, attempt) = controller.claim(&pool, ip, "target", "B.EXAMPLE.", None).unwrap();
@@ -4021,7 +4105,7 @@ mod tests {
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["b.example:21117", "a.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route: RelayRoute::Native, address: address.into(), uuid: None,
+                route: RelayRoute::Native, address: address.into(),
             }));
         }
         let empty = serde_json::json!({"schema":1,"version":2,"nodes":[]});
@@ -4032,7 +4116,7 @@ mod tests {
         };
         let (_, attempt) = controller.claim(&pool, ip, "target", &reply.relay_server, Some(false)).unwrap();
         assert!(matches!(&attempt, RelayAttempt::Selected { address, .. } if address == "a.example:21117"));
-        let refusal = RendezvousServer::check_relay_reply(&pool, Some(attempt), &mut reply).unwrap();
+        let refusal = RendezvousServer::check_relay_reply(&pool, attempt, &mut reply, None).unwrap();
         assert_eq!(refusal.punch_hole_response().other_failure, NO_RELAY);
         assert!(controller.claim(&pool, ip, "target", "a.example", Some(false)).is_none());
         assert!(controller.claim(&pool, ip, "target", "b.example", Some(false)).is_some());
@@ -4045,7 +4129,7 @@ mod tests {
         let mut controller = Controller::new(connection);
         let ip = "192.0.2.20".parse().unwrap();
         let selected = |host: &str| RelayAttempt::Selected {
-            route: RelayRoute::Native, address: host.into(), uuid: None,
+            route: RelayRoute::Native, address: host.into(),
         };
         assert!(controller.remember("target", ip, selected("a.example:21117")));
         assert!(controller.claim(&pool, ip, "", "a.example", Some(false)).is_some());
@@ -4068,7 +4152,7 @@ mod tests {
         let ip = "192.0.2.20".parse().unwrap();
         for address in ["a.example:21117", "b.example:21117"] {
             assert!(controller.remember("target", ip, RelayAttempt::Selected {
-                route: RelayRoute::Native, address: address.into(), uuid: None,
+                route: RelayRoute::Native, address: address.into(),
             }));
         }
         for (name, expected) in [("B.EXAMPLE.", "b.example:21117"), ("a.example", "a.example:21117")] {
@@ -4103,14 +4187,17 @@ mod tests {
             ..Default::default()
         };
         let punch = RelayAttempt::Punch(RelayRoute::Native);
-        let refusal = RendezvousServer::check_relay_reply(&pool, Some(punch), &mut offer).unwrap();
+        let refusal = RendezvousServer::check_relay_reply(&pool, punch, &mut offer, None).unwrap();
         assert_eq!(refusal.punch_hole_response().other_failure, NO_RELAY);
         let previous = RelayAttempt::Requested {
             address: "previous.example:21117".into(),
             route: RelayRoute::Native,
+            selected_uuid: None,
+            uid: None,
+            ticket: String::new(),
         };
         let mut ack = RelayResponse::default();
-        let refusal = RendezvousServer::check_relay_reply(&pool, Some(previous), &mut ack).unwrap();
+        let refusal = RendezvousServer::check_relay_reply(&pool, previous, &mut ack, None).unwrap();
         assert_eq!(refusal.relay_response().refuse_reason, NO_RELAY);
     }
 

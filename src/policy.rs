@@ -16,6 +16,8 @@
 //! clients), or by its public IP matched against peers registered from that IP
 //! in the last 30 seconds.
 
+pub(crate) mod device;
+
 use crate::common::report::{self, Outcome};
 use crate::relay_pool::{PoolConfig, RelayPool};
 use hbb_common::{log, tokio};
@@ -61,6 +63,10 @@ const DENY_WAITING: &str = "Device policy is unavailable. Please try again short
 pub struct Snapshot {
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    register_auth_mode: device::Mode,
+    #[serde(default)]
+    device_min_rev: HashMap<String, u32>,
     /// Approved devices that may start sessions.
     #[serde(default)]
     pub allow: HashSet<String>,
@@ -96,6 +102,11 @@ impl Snapshot {
             return Err("policy exceeds 16 MiB".to_owned());
         }
         let snap: Self = serde_json::from_slice(body).map_err(|_| "malformed policy")?;
+        // Imported console IDs may exceed the registration wire limit.
+        // Keep their floors without rejecting unrelated revocations.
+        if snap.device_min_rev.values().any(|rev| *rev == 0) {
+            return Err("invalid credential revision".to_owned());
+        }
         match snap.mode.as_str() {
             "open" | "approved" => Ok(snap),
             _ => Err("missing or unknown policy mode".to_owned()),
@@ -176,6 +187,9 @@ struct State {
     secret: String,
     snapshot: Option<Arc<Snapshot>>,
     fail_closed: bool,
+    register_override: Option<device::Mode>,
+    register_boot: Option<device::Mode>,
+    registration_ttl: Duration,
     // None until the live static policy has a valid encoding for the disk
     // retry queue. Some("") also covers a console without ETag support.
     etag: Option<String>,
@@ -624,6 +638,8 @@ pub(crate) fn start(relays: RelayPool) {
     if let Ok(mut state) = STATE.write() {
         state.secret = secret.clone();
         state.fail_closed = fail_closed;
+        // Require a recent live policy in strict mode, including after restart.
+        state.registration_ttl = Duration::from_secs(interval * 3 + 30);
     }
     match load_cache(Path::new(SNAPSHOT_FILE), fail_closed, &relays) {
         Some(snap) => {

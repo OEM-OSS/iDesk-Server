@@ -100,6 +100,7 @@ impl Connection {
 }
 
 pub(crate) struct Registration {
+    pub grant: crate::policy::device::Grant,
     pub connection: Connection,
     pub last_seen: Instant,
 }

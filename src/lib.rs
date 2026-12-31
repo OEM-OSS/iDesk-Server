@@ -6,6 +6,7 @@ mod peer;
 mod policy;
 mod punch;
 mod relay_pool;
+pub mod relay_ticket;
 mod webrtc_signal;
 mod version;
 

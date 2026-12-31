@@ -281,10 +281,15 @@ fn snapshot(dir: &Path) -> Value {
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn join(port: u16, pair: &str, id: &str) -> Ws {
+    join_with_ticket(port, pair, id, &public_key(), "").await
+}
+
+async fn join_with_ticket(port: u16, pair: &str, id: &str, key: &str, ticket: &str) -> Ws {
     let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", port + 2)).await.unwrap();
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
-        uuid: pair.to_owned(), id: id.to_owned(), licence_key: public_key(),
+        uuid: pair.to_owned(), id: id.to_owned(), licence_key: key.to_owned(),
+        relay_ticket: ticket.to_owned(),
         ..Default::default()
     });
     ws.send(Message::Binary(msg.write_to_bytes().unwrap().into())).await.unwrap();
@@ -474,6 +479,47 @@ async fn superseded_boot_drains_reports_and_stays_idle_until_signalled() {
         }).await.expect("idle relay ignored SIGTERM");
         assert!(status.success());
     }
+}
+
+#[tokio::test]
+async fn enabling_tickets_rejects_old_waiters_and_preserves_established_pairs() {
+    use idesk_server::relay_ticket::issue;
+    sodiumoxide::init().unwrap();
+    let (pk, sk) = sodiumoxide::crypto::sign::gen_keypair();
+    let key = base64::encode(pk.0);
+    let port = 31966;
+    let dir = fixture();
+    let mut body = config(port, 1, true, 512);
+    body["public_key"] = json!(key);
+    let (url, state) = console(body.clone());
+    let _relay = start(dir.path(), &url, port);
+    listening(port).await;
+    // An old console omits the mode and still admits legacy devices.
+    let mut a = join_with_ticket(port, "live", "", &key, "").await;
+    let mut b = join_with_ticket(port, "live", "123456789", &key, "").await;
+    transfer(&mut a, &mut b).await;
+    let mut pending = join_with_ticket(port, "new", "", &key, "").await;
+    assert!(timeout(Duration::from_millis(200), pending.next()).await.is_err());
+    body["config_version"] = json!(2);
+    body["relay_ticket_mode"] = json!("required");
+    state.lock().unwrap().body = body;
+    until(|| state.lock().unwrap().applied == Some(2)).await;
+    let closed = timeout(Duration::from_secs(3), pending.next()).await.unwrap();
+    assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+    transfer(&mut b, &mut a).await;
+
+    let now = idesk_server::common::now();
+    let unbound = issue(&sk, "new", "", now).unwrap();
+    let wrong = issue(&sk, "new", "22222222-2222-4222-8222-222222222222", now).unwrap();
+    for ticket in ["", &unbound, &wrong] {
+        let mut rejected = join_with_ticket(port, "new", "", &key, ticket).await;
+        let closed = timeout(Duration::from_secs(2), rejected.next()).await.unwrap();
+        assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+    }
+    let valid = issue(&sk, "new", NODE, now).unwrap();
+    let mut first = join_with_ticket(port, "new", "", &key, &valid).await;
+    let mut second = join_with_ticket(port, "new", "123456789", &key, &valid).await;
+    transfer(&mut first, &mut second).await;
 }
 
 #[tokio::test]

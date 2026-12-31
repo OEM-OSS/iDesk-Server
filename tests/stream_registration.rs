@@ -655,6 +655,7 @@ fn assert_relay_denied(reply: RendezvousMessage) {
 
 #[tokio::test]
 async fn standalone_native_fallback_reuses_the_punch_offer_on_a_new_tcp_connection() {
+    use idesk_server::relay_ticket::{accepts, RelayTicketMode};
     let id = "123456771";
     let cases: &[(&[&str], &str, &str)] = &[
         (&["-r", "relay.example"], "relay.example", "RELAY.example.:21117"),
@@ -683,6 +684,7 @@ async fn standalone_native_fallback_reuses_the_punch_offer_on_a_new_tcp_connecti
         let forwarded = recv(&mut target).await;
         assert!(forwarded.has_punch_hole());
         assert_eq!(forwarded.punch_hole().relay_server, offered);
+        assert_eq!(forwarded.punch_hole().relay_ticket.is_empty(), offered.is_empty());
         // Without -r the device can return its locally derived relay.
         let returned = if offered.is_empty() { endpoint } else { offered };
         let mut reply = RendezvousMessage::new();
@@ -716,6 +718,10 @@ async fn standalone_native_fallback_reuses_the_punch_offer_on_a_new_tcp_connecti
             assert_eq!(relay.id, id);
             assert_eq!(relay.relay_server, address);
             assert!(relay.licence_key.is_empty());
+            assert!(accepts(
+                RelayTicketMode::Required, &server.key, None, &relay.uuid,
+                &relay.relay_ticket, idesk_server::common::now(),
+            ));
             let mut ack = RendezvousMessage::new();
             ack.set_relay_response(RelayResponse {
                 socket_addr: relay.socket_addr.clone(),
@@ -725,6 +731,7 @@ async fn standalone_native_fallback_reuses_the_punch_offer_on_a_new_tcp_connecti
             let ack = fallback.recv().await;
             assert!(ack.has_relay_response());
             assert!(ack.relay_response().refuse_reason.is_empty());
+            assert!(ack.relay_response().relay_ticket == relay.relay_ticket);
         }
     }
 }
@@ -877,7 +884,7 @@ async fn ws_relay_request_is_tagged_and_each_request_gets_one_reply() {
         }
     })
     .await;
-    assert!(extra.is_err(), "an unrequested reply got through: {extra:?}");
+    assert!(extra.is_err(), "an unrequested reply got through");
 }
 
 async fn udp_exchange(udp: &UdpSocket, port: u16, msg: RendezvousMessage) -> Option<RendezvousMessage> {

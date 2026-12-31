@@ -32,6 +32,7 @@ use hbb_common::{
     },
     ResultType,
 };
+use idesk_server::relay_ticket::{self, RelayTicketMode};
 use sodiumoxide::crypto::sign;
 use std::{
     collections::{HashMap, HashSet},
@@ -157,6 +158,9 @@ pub(crate) struct RelayControl {
     stop: Notify,
     managed: bool,
     reject_anonymous: bool,
+    node_uid: Option<String>,
+    ticket_override: Option<RelayTicketMode>,
+    ticket_required: AtomicBool,
     rates: std::sync::RwLock<Option<SessionRates>>,
 }
 
@@ -190,6 +194,9 @@ impl RelayControl {
             stop: Notify::new(),
             managed,
             reject_anonymous: false,
+            node_uid: None,
+            ticket_override: None,
+            ticket_required: AtomicBool::new(false),
             rates: std::sync::RwLock::new(None),
         }
     }
@@ -225,9 +232,12 @@ impl RelayControl {
             threshold: limits.slow_above,
             after_ms: Some(after),
         };
-        if !config.enabled {
+        let mode = self.ticket_override.unwrap_or(config.relay_ticket_mode);
+        if !config.enabled || self.ticket_mode() != mode {
+            // A waiter admitted under the old policy cannot complete a new pair.
             self.pause();
         }
+        self.ticket_required.store(mode == RelayTicketMode::Required, Ordering::SeqCst);
         self.limiter.set_speed_limit(total as _);
         // Keep the original loopback diagnostics readable. Sessions take a
         // single coherent copy of the rates, never a mixture of two versions.
@@ -247,6 +257,14 @@ impl RelayControl {
 
     pub(crate) fn accepts(&self, generation: usize) -> bool {
         self.accepting_new_pairs() && self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    fn ticket_mode(&self) -> RelayTicketMode {
+        if self.ticket_required.load(Ordering::SeqCst) {
+            RelayTicketMode::Required
+        } else {
+            RelayTicketMode::Optional
+        }
     }
 }
 
@@ -287,6 +305,15 @@ async fn listed(list: &RwLock<HashSet<String>>, ips: &[String; 2]) -> bool {
     ips.iter().any(|ip| list.contains(ip))
 }
 
+fn ticket_override(value: &str) -> ResultType<Option<RelayTicketMode>> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "optional" => Ok(Some(RelayTicketMode::Optional)),
+        "required" => Ok(Some(RelayTicketMode::Required)),
+        _ => bail!("Set IDESK_RELAY_TICKET_MODE to optional or required"),
+    }
+}
+
 fn reject_anonymous(value: &str) -> ResultType<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "false" | "no" | "n" | "off" => Ok(false),
@@ -307,8 +334,12 @@ pub async fn start_with_bind(
     if settings.is_none() {
         check_params();
     }
+    let ticket_override = ticket_override(&crate::common::get_arg("IDESK_RELAY_TICKET_MODE"))?;
     let control = Arc::new(RelayControl {
         reject_anonymous: reject_anonymous(&crate::common::get_arg("IDESK_RELAY_REJECT_ANONYMOUS"))?,
+        node_uid: settings.as_ref().map(|s| s.uid.clone()),
+        ticket_override,
+        ticket_required: AtomicBool::new(ticket_override == Some(RelayTicketMode::Required)),
         ..RelayControl::new(settings.is_some())
     });
     let listen_signal = crate::common::listen_signal();
@@ -326,6 +357,9 @@ pub async fn start_with_bind(
     } else {
         get_server_sk(key)?
     };
+    if control.ticket_mode() == RelayTicketMode::Required && relay_ticket::public_key(&key).is_none() {
+        bail!("Required relay tickets need an Ed25519 public key");
+    }
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -795,11 +829,18 @@ async fn make_pair_(
         log::warn!("Relay authentication failed: invalid key");
         return;
     }
-    if crate::common::validate_relay_uuid(&rf.uuid).is_err() {
+    let Handshake { control, generation, permit } = handshake;
+    if !relay_ticket::accepts(
+        control.ticket_mode(),
+        key,
+        control.node_uid.as_deref(),
+        &rf.uuid,
+        &rf.relay_ticket,
+        crate::common::now(),
+    ) {
         return;
     }
     drop(bytes);
-    let Handshake { control, generation, permit } = handshake;
     let mut peers = PEERS.lock().await;
     if !control.accepts(generation) {
         return;
@@ -1414,6 +1455,14 @@ pub(crate) mod tests {
         timeout(1000, control.superseded()).await.unwrap();
         control.accept_new_pairs.store(true, Ordering::SeqCst);
         assert!(!control.accepting_new_pairs());
+    }
+
+    #[test]
+    fn ticket_policy_follows_the_console_until_explicitly_overridden() {
+        assert_eq!(ticket_override("").unwrap(), None);
+        assert_eq!(ticket_override("optional").unwrap(), Some(RelayTicketMode::Optional));
+        assert_eq!(ticket_override(" Required ").unwrap(), Some(RelayTicketMode::Required));
+        assert!(ticket_override("typo").is_err());
     }
 
     #[test]

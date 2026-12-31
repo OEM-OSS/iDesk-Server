@@ -182,6 +182,8 @@ pub(crate) struct Config {
     pub enabled: bool,
     pub config_version: u64,
     pub public_key: String,
+    #[serde(default)]
+    pub relay_ticket_mode: idesk_server::relay_ticket::RelayTicketMode,
     pub relay_group: String,
     pub advertise: Advertise,
     pub listen: Listen,

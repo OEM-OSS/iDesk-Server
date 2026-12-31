@@ -28,6 +28,7 @@ const PORT: i32 = 31236;
 const PORT_RACE: i32 = 31276;
 const PORT_LIMITS: i32 = 31296;
 const PORT_PROXY: i32 = 31346;
+const PORT_TICKETS: i32 = 31946;
 const KEY: &str = "relay-test-key";
 
 struct Hbbr(Child);
@@ -52,13 +53,20 @@ async fn spawn_with_proxies(dir: &std::path::Path, port: i32, proxies: &str) -> 
 }
 
 async fn spawn_configured(dir: &std::path::Path, port: i32, proxies: &str, reject: &str) -> Hbbr {
+    spawn_with_tickets(dir, port, proxies, reject, KEY, "").await
+}
+
+async fn spawn_with_tickets(
+    dir: &std::path::Path, port: i32, proxies: &str, reject: &str, key: &str, mode: &str,
+) -> Hbbr {
     let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir)
-        .args(["-p", &port.to_string(), "-k", KEY])
+        .args(["-p", &port.to_string(), "-k", key])
         .env_remove("KEY")
         .env_remove("PORT")
         .env("TRUSTED_PROXIES", proxies)
         .env("IDESK_RELAY_REJECT_ANONYMOUS", reject)
+        .env("IDESK_RELAY_TICKET_MODE", mode)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -110,11 +118,16 @@ fn request_relay(uuid: &str, key: &str) -> Vec<u8> {
 }
 
 fn request_with_id(uuid: &str, key: &str, id: &str) -> Vec<u8> {
+    request_with_ticket(uuid, key, id, "")
+}
+
+fn request_with_ticket(uuid: &str, key: &str, id: &str, ticket: &str) -> Vec<u8> {
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
         id: id.to_owned(),
         uuid: uuid.to_owned(),
         licence_key: key.to_owned(),
+        relay_ticket: ticket.to_owned(),
         ..Default::default()
     });
     msg.write_to_bytes().unwrap()
@@ -131,10 +144,14 @@ async fn ws_join_on(port: i32, uuid: &str, key: &str) -> Ws {
 }
 
 async fn ws_join_with_id(port: i32, uuid: &str, key: &str, id: &str) -> Ws {
+    ws_join_with_ticket(port, uuid, key, id, "").await
+}
+
+async fn ws_join_with_ticket(port: i32, uuid: &str, key: &str, id: &str, ticket: &str) -> Ws {
     let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", port + 2))
         .await
         .expect("websocket connects");
-    ws.send(Message::Binary(request_with_id(uuid, key, id).into()))
+    ws.send(Message::Binary(request_with_ticket(uuid, key, id, ticket).into()))
         .await
         .unwrap();
     ws
@@ -147,6 +164,41 @@ async fn ws_recv(ws: &mut Ws) -> Option<Vec<u8>> {
             Ok(Some(Ok(_))) => continue,
             _ => return None,
         }
+    }
+}
+
+#[tokio::test]
+async fn bad_tickets_can_neither_create_nor_consume_a_waiter() {
+    use idesk_server::relay_ticket::issue;
+    sodiumoxide::init().unwrap();
+    let (pk, sk) = sodiumoxide::crypto::sign::gen_keypair();
+    let key = base64::encode(pk.0);
+    for (port, mode) in [(PORT_TICKETS, "required"), (PORT_TICKETS + 10, "optional")] {
+        let dir = tempfile::tempdir().unwrap();
+        let _hbbr = spawn_with_tickets(dir.path(), port, "", "", &key, mode).await;
+        let now = idesk_server::common::now();
+        let valid = issue(&sk, "pair", "", now).unwrap();
+        let wrong = issue(&sk, "other", "", now).unwrap();
+        let expired = issue(&sk, "pair", "", now - 180).unwrap();
+        for ticket in ["", "invalid", &wrong, &expired] {
+            if ticket.is_empty() && mode == "optional" {
+                continue;
+            }
+            let mut denied = ws_join_with_ticket(port, "pair", &key, "", ticket).await;
+            let closed = timeout(Duration::from_secs(2), denied.next()).await
+                .expect("invalid first leg must close before the waiting timeout");
+            assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+        }
+        let mut first = ws_join_with_ticket(port, "pair", &key, "device", &valid).await;
+        assert!(timeout(Duration::from_millis(200), first.next()).await.is_err());
+        let invalid = if mode == "required" { "" } else { "invalid" };
+        let mut denied = ws_join_with_ticket(port, "pair", &key, "", invalid).await;
+        let closed = timeout(Duration::from_secs(2), denied.next()).await.unwrap();
+        assert!(matches!(closed, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+        let ticket = if mode == "required" { valid.as_str() } else { "" };
+        let mut second = ws_join_with_ticket(port, "pair", &key, "", ticket).await;
+        second.send(Message::Binary(Bytes::from_static(b"paired"))).await.unwrap();
+        assert_eq!(ws_recv(&mut first).await.as_deref(), Some(&b"paired"[..]));
     }
 }
 
