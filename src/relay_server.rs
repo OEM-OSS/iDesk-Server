@@ -156,6 +156,7 @@ pub(crate) struct RelayControl {
     superseded: AtomicBool,
     stop: Notify,
     managed: bool,
+    reject_anonymous: bool,
     rates: std::sync::RwLock<Option<SessionRates>>,
 }
 
@@ -188,6 +189,7 @@ impl RelayControl {
             superseded: AtomicBool::new(false),
             stop: Notify::new(),
             managed,
+            reject_anonymous: false,
             rates: std::sync::RwLock::new(None),
         }
     }
@@ -285,6 +287,14 @@ async fn listed(list: &RwLock<HashSet<String>>, ips: &[String; 2]) -> bool {
     ips.iter().any(|ip| list.contains(ip))
 }
 
+fn reject_anonymous(value: &str) -> ResultType<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "n" | "off" => Ok(false),
+        "1" | "true" | "yes" | "y" | "on" => Ok(true),
+        _ => bail!("Set IDESK_RELAY_REJECT_ANONYMOUS to true or false"),
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start_with_bind(
     bind_addr: Option<IpAddr>,
@@ -297,7 +307,10 @@ pub async fn start_with_bind(
     if settings.is_none() {
         check_params();
     }
-    let control = Arc::new(RelayControl::new(settings.is_some()));
+    let control = Arc::new(RelayControl {
+        reject_anonymous: reject_anonymous(&crate::common::get_arg("IDESK_RELAY_REJECT_ANONYMOUS"))?,
+        ..RelayControl::new(settings.is_some())
+    });
     let listen_signal = crate::common::listen_signal();
     tokio::pin!(listen_signal);
     let mut pending_node = None;
@@ -807,6 +820,13 @@ async fn make_pair_(
         }
         return;
     };
+    // Either leg may arrive first. Only the controller normally names the
+    // device, so decide after consuming both legs and before counting a pair.
+    if control.reject_anonymous && rf.id.is_empty() && waiting.id.is_empty() {
+        drop(peers);
+        log::warn!("Rejected anonymous relay pair: neither side supplied a device ID");
+        return;
+    }
     // Reserve under the same lock used by shutdown to discard waiters.
     // Otherwise a matching handshake could join after drain observed zero.
     let _active_pair = COUNTERS.paired();
@@ -1394,6 +1414,17 @@ pub(crate) mod tests {
         timeout(1000, control.superseded()).await.unwrap();
         control.accept_new_pairs.store(true, Ordering::SeqCst);
         assert!(!control.accepting_new_pairs());
+    }
+
+    #[test]
+    fn anonymous_relay_rejection_is_opt_in() {
+        for value in ["", "0", "false", "no", "N", "off"] {
+            assert!(!reject_anonymous(value).unwrap());
+        }
+        for value in ["1", "true", "yes", "Y", " ON "] {
+            assert!(reject_anonymous(value).unwrap());
+        }
+        assert!(reject_anonymous("unknown").is_err());
     }
 
     #[test]

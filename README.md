@@ -42,6 +42,10 @@ or the connection must already be bound to a device. A shared address
 does not establish device identity. Check large NAT deployments before
 enabling the stricter policy.
 
+Set `IDESK_RELAY_REJECT_ANONYMOUS=true` on the relay to reject a pair
+when neither leg supplies a device ID. The default is off. One named
+leg is sufficient, and the ID alone does not authenticate the peer.
+
 ## Transport support
 
 - `idesk-hbbs` signs the signalling offer with its server key and encrypts

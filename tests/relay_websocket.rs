@@ -48,12 +48,17 @@ async fn spawn_hbbr_on(dir: &std::path::Path, port: i32) -> Hbbr {
 }
 
 async fn spawn_with_proxies(dir: &std::path::Path, port: i32, proxies: &str) -> Hbbr {
+    spawn_configured(dir, port, proxies, "").await
+}
+
+async fn spawn_configured(dir: &std::path::Path, port: i32, proxies: &str, reject: &str) -> Hbbr {
     let child = Command::new(env!("CARGO_BIN_EXE_idesk-hbbr"))
         .current_dir(dir)
         .args(["-p", &port.to_string(), "-k", KEY])
         .env_remove("KEY")
         .env_remove("PORT")
         .env("TRUSTED_PROXIES", proxies)
+        .env("IDESK_RELAY_REJECT_ANONYMOUS", reject)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -101,8 +106,13 @@ async fn relay_rechecks_the_first_proxied_client_and_skips_non_data_frames() {
 }
 
 fn request_relay(uuid: &str, key: &str) -> Vec<u8> {
+    request_with_id(uuid, key, "")
+}
+
+fn request_with_id(uuid: &str, key: &str, id: &str) -> Vec<u8> {
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
+        id: id.to_owned(),
         uuid: uuid.to_owned(),
         licence_key: key.to_owned(),
         ..Default::default()
@@ -117,10 +127,14 @@ async fn ws_join(uuid: &str, key: &str) -> Ws {
 }
 
 async fn ws_join_on(port: i32, uuid: &str, key: &str) -> Ws {
+    ws_join_with_id(port, uuid, key, "").await
+}
+
+async fn ws_join_with_id(port: i32, uuid: &str, key: &str, id: &str) -> Ws {
     let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}", port + 2))
         .await
         .expect("websocket connects");
-    ws.send(Message::Binary(request_relay(uuid, key).into()))
+    ws.send(Message::Binary(request_with_id(uuid, key, id).into()))
         .await
         .unwrap();
     ws
@@ -157,6 +171,30 @@ async fn tcp_join_on(port: i32, ip: std::net::IpAddr, uuid: &str) -> Framed<TcpS
         .await
         .unwrap();
     framed
+}
+
+#[tokio::test]
+async fn strict_relay_consumes_both_anonymous_legs_but_allows_either_side_to_name_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = 31656;
+    let _hbbr = spawn_configured(dir.path(), port, "", "true").await;
+    let mut first = ws_join_on(port, "anonymous", KEY).await;
+    let mut second = ws_join_on(port, "anonymous", KEY).await;
+    for leg in [&mut first, &mut second] {
+        let result = timeout(Duration::from_secs(3), leg.next()).await.unwrap();
+        assert!(matches!(result, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
+    }
+    // The refused pair leaves no waiting leg behind under the same UUID.
+    for (uuid, a, b) in [
+        ("anonymous", "123456789", ""),
+        ("device-first", "", "123456789"),
+        ("both", "123456789", "123456789"),
+    ] {
+        let mut sender = ws_join_with_id(port, uuid, KEY, a).await;
+        let mut receiver = ws_join_with_id(port, uuid, KEY, b).await;
+        sender.send(Message::Binary(Bytes::from_static(b"data"))).await.unwrap();
+        assert_eq!(ws_recv(&mut receiver).await.as_deref(), Some(&b"data"[..]));
+    }
 }
 
 #[tokio::test]
