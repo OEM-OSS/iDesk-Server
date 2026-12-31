@@ -316,10 +316,8 @@ incoming-only devices, which is best effort for signed-out clients.
 
 ## WebSocket desktop clients
 
-Desktop clients can use this server over
-WebSocket only, so everything goes through port 443. Upstream `hbbs` answers
-their registration with `NOT_SUPPORT`, so they never show as online. The same
-registration over plain TCP serves clients that use a proxy or have
+Desktop clients can register and stay online over WebSocket alone on port 443.
+Registration over plain TCP serves clients that use a proxy or have
 `disable-udp` set. Contributed by vk2amv.
 
 ### Client settings
