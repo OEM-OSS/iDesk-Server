@@ -138,7 +138,9 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross --locked
 
       - name: Build
-        run: cross build --release --all-features --target ${{ matrix.target }}
+        run: |
+          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=/project=/src --remap-path-prefix=/root/.cargo=/cargo --remap-path-prefix=/cargo/registry/src=/deps --remap-path-prefix=/cargo/git/checkouts=/git"
+          cross build --release --all-features --target ${{ matrix.target }}
 
       - name: Collect binaries
         run: |
