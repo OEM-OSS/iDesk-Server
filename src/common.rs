@@ -1,8 +1,7 @@
 // Modified by the CortenDesk Server project on 2026-11-03: client address from
 // trusted proxies (`client_ip`). Modified on 2026-11-04: key file handling
 // (`gen_sk`), ported from upstream rustdesk-server commit 873230e. See
-// CHANGES.md. This file is part of a modified version of rustdesk-server,
-// distributed under the AGPL-3.0 like the original.
+// CHANGES.md. This file is part of a modified version of rustdesk-server.
 
 pub(crate) mod admission;
 pub(crate) mod report;

@@ -1,6 +1,5 @@
 // Added by the CortenDesk Server project on 2026-11-04. See CHANGES.md.
-// This file is part of a modified version of rustdesk-server, distributed under
-// the AGPL-3.0 like the original.
+// This file is part of a modified version of rustdesk-server.
 
 //! UDP hole punching and IPv6 peer-to-peer for RustDesk 1.5 (issue #18).
 //!

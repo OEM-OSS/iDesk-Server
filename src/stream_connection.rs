@@ -1,6 +1,6 @@
 // Added by the CortenDesk Server project on 2026-11-03, based on PR #1 by
 // vk2amv. See CHANGES.md. This file is part of a modified version of
-// rustdesk-server, distributed under the AGPL-3.0 like the original.
+// rustdesk-server.
 
 //! Ownership and bounded outbound queues for registered signalling streams.
 use hbb_common::{

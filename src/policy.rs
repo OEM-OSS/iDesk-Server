@@ -1,6 +1,5 @@
 // Added by the CortenDesk Server project on 2026-09-29. See CHANGES.md.
-// This file is part of a modified version of rustdesk-server, distributed under
-// the AGPL-3.0 like the original.
+// This file is part of a modified version of rustdesk-server.
 
 //! Device access policy and relay pool from an iDesk console, with LAN
 //! address and relay probe reports back to it.

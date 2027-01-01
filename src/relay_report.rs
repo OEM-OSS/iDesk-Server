@@ -1,6 +1,5 @@
 // Added by the CortenDesk Server project on 2026-11-03. See CHANGES.md.
-// This file is part of a modified version of rustdesk-server, distributed under
-// the AGPL-3.0 like the original.
+// This file is part of a modified version of rustdesk-server.
 
 //! Relay sessions reported to an iDesk console (issue #130).
 //!

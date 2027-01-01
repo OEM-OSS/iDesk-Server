@@ -17,8 +17,7 @@
 // command; idle cache entries are pruned; key exchange version 1; device
 // uuids are not logged; UDP hole punching and IPv6 peer-to-peer
 // (`crate::punch`). See CHANGES.md.
-// This file is part of a modified version of rustdesk-server, distributed under
-// the AGPL-3.0 like the original.
+// This file is part of a modified version of rustdesk-server.
 
 mod online;
 

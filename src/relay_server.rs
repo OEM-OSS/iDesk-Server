@@ -3,8 +3,7 @@
 // Modified on 2026-11-04: a timeout on relay writes; pairing under one lock;
 // key file errors stop the server; a size limit before pairing; whole admin
 // console replies; relay session uuids are not logged. See CHANGES.md.
-// This file is part of a modified version of rustdesk-server, distributed under
-// the AGPL-3.0 like the original.
+// This file is part of a modified version of rustdesk-server.
 
 use crate::common::admission::{ip_key, retry_accept, Permit, Quota};
 use crate::relay_node::{

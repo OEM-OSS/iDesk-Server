@@ -1,6 +1,6 @@
 // Modified by the CortenDesk Server project on 2026-11-04: `delete_peer`, for
 // releasing an ID; sqlx 0.8. See CHANGES.md. This file is part of a modified version of
-// rustdesk-server, distributed under the AGPL-3.0 like the original.
+// rustdesk-server.
 
 use async_trait::async_trait;
 use hbb_common::{log, tokio::time::timeout, ResultType};

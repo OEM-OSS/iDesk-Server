@@ -117,7 +117,10 @@ jobs:
 
       - name: Build
         run: |
+          sysroot="$(rustc --print sysroot)"
+          test -n "$sysroot"
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=/project=/src --remap-path-prefix=/root/.cargo=/cargo --remap-path-prefix=/cargo/registry/src=/deps --remap-path-prefix=/cargo/git/checkouts=/git"
+          export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=/usr/local/rustup=/rustup --remap-path-prefix=/root/.rustup=/rustup --remap-path-prefix=$sysroot=/rust"
           cross build --release --all-features --target ${{ matrix.target }}
 
       - name: Collect binaries
@@ -125,6 +128,18 @@ jobs:
           mkdir -p bin/${{ matrix.arch }}
           cp target/${{ matrix.target }}/release/{idesk-hbbs,idesk-hbbr,idesk-utils} bin/${{ matrix.arch }}/
           chmod +x bin/${{ matrix.arch }}/*
+
+      - name: Check binaries for repository and build paths
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          for name in ("idesk-hbbs", "idesk-hbbr", "idesk-utils"):
+              data = (Path("bin/${{ matrix.arch }}") / name).read_bytes().lower()
+              if not data or b"oem-oss" in data or b"/home/runner/work" in data or b"/project" in data:
+                  raise SystemExit(f"::error::{name} failed the binary privacy check")
+              print(f"{name} passed the binary privacy check")
+          PY
 
       - uses: actions/upload-artifact@v4
         with:

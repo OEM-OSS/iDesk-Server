@@ -2,8 +2,7 @@
 // persistent TCP or WebSocket stream (`Peer::stream`), based on PR #1 by
 // vk2amv. Modified on 2026-11-04: `MAX_PEER_ID_LEN`; `PeerMap::release`;
 // pruning of idle peers and expired per-IP entries (`PeerMap::prune`). See
-// CHANGES.md. This file is part of a modified version of rustdesk-server,
-// distributed under the AGPL-3.0 like the original.
+// CHANGES.md. This file is part of a modified version of rustdesk-server.
 
 use crate::common::*;
 use crate::database;

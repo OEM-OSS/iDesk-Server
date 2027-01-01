@@ -1,5 +1,5 @@
-// Part of CortenDesk Server, a modified version of rustdesk-server distributed
-// under the AGPL-3.0. Added on 2026-11-01. See CHANGES.md.
+// Part of CortenDesk Server, a modified version of rustdesk-server.
+// Added on 2026-11-01. See CHANGES.md.
 
 //! WebRTC signalling routes (RustDesk 1.5).
 //!
