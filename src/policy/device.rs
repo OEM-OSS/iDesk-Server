@@ -148,6 +148,10 @@ pub(crate) fn register(id: &str, uuid: &[u8], ticket: &str) -> Option<Grant> {
     STATE.read().ok()?.authorize_registration(id, uuid, ticket, now_secs())
 }
 
+pub(crate) fn requires_ticket() -> bool {
+    STATE.read().map_or(true, |state| state.registration_mode() == Mode::Strict)
+}
+
 impl Grant {
     pub(crate) fn current(self, id: &str) -> bool {
         STATE.read().is_ok_and(|state| state.permits(id, self, now_secs()))
@@ -183,6 +187,10 @@ impl OnlineProof {
                 return false;
             }
         }
+        self.current(id)
+    }
+
+    pub(crate) fn current(&self, id: &str) -> bool {
         STATE.read().is_ok_and(|state| {
             state.snapshot.as_ref().is_some_and(|s| s.approved(id))
                 && state.permits(id, self.grant, now_secs())
@@ -258,11 +266,17 @@ mod tests {
         assert!(accepts(&state, ID, ""));
         assert!(!accepts(&state, "absent", ""));
         state.register_boot = Some(Mode::Strict);
+        assert_eq!(state.registration_mode(), Mode::Strict);
         assert!(!accepts(&state, ID, TICKET));
-        state.register_override = Some(Mode::Strict);
+        state.register_override = Some(Mode::Open);
+        assert_eq!(state.registration_mode(), Mode::Open);
+        state.register_override = None;
         state.pulled_at = Some(Instant::now());
+        assert_eq!(state.registration_mode(), Mode::Approved);
+        state.register_override = Some(Mode::Strict);
         assert!(!accepts(&state, ID, ""));
         let grant = state.authorize_registration(ID, UUID, TICKET, NOW).unwrap();
+        assert!(!state.permits(ID, grant, NOW + LIFETIME + CLOCK_SKEW + 1));
         state.registration_ttl = Duration::ZERO;
         state.pulled_at = Some(Instant::now() - Duration::from_secs(1));
         assert!(!state.permits(ID, grant, NOW));

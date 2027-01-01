@@ -38,17 +38,95 @@ async fn udp(port: i32, socket: &UdpSocket, msg: RendezvousMessage) -> register_
         .register_pk_response().result.enum_value().unwrap()
 }
 
-async fn online(port: i32, ticket: &str) -> Vec<u8> {
-    let mut ws = ws_via_proxy(port, QUERY_IP).await;
+fn online_request(owner: &str, ticket: &str) -> RendezvousMessage {
     let mut msg = RendezvousMessage::new();
     msg.set_online_request(OnlineRequest {
-        id: ID.into(),
+        id: owner.into(),
         device_ticket: ticket.into(),
         peers: vec![ID.into()],
         ..Default::default()
     });
-    ws_send(&mut ws, msg).await;
+    msg
+}
+
+async fn online(port: i32, ticket: &str) -> Vec<u8> {
+    let mut ws = ws_via_proxy(port, QUERY_IP).await;
+    ws_send(&mut ws, online_request(ID, ticket)).await;
     ws_reply(&mut ws, 3000).await.unwrap().online_response().states.to_vec()
+}
+
+async fn assert_online_listeners(port: i32, host: std::net::IpAddr, owner: &str, bearer: &str, expected: u8) {
+    let mut tcp = connect(port).await;
+    send(&mut tcp, online_request(owner, bearer)).await;
+    assert_eq!(reply(&mut tcp, 3000).await.unwrap().online_response().states.to_vec(), [expected]);
+
+    let stream = TcpStream::connect((host, (port - 1) as u16)).await.unwrap();
+    let mut nat = Framed::new(stream, BytesCodec::new());
+    send(&mut nat, online_request(owner, bearer)).await;
+    assert_eq!(reply(&mut nat, 3000).await.unwrap().online_response().states.to_vec(), [expected]);
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws/id", port + 2);
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url.as_str()).await.unwrap();
+    ws_send(&mut ws, online_request(owner, bearer)).await;
+    assert_eq!(ws_reply(&mut ws, 3000).await.unwrap().online_response().states.to_vec(), [expected]);
+}
+
+#[tokio::test]
+async fn strict_registration_never_shares_online_access_with_another_socket() {
+    const VIEWER: &str = "123456790";
+    let port = 32636;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, console) = start_console(json!({
+        "mode":"open","register_auth_mode":"strict","allow":[ID, VIEWER]
+    }));
+    let (_hbbs, _) = spawn_hbbs_env(dir.path(), port, Some(&url), &[
+        ("TRUSTED_PROXIES", "127.0.0.1/32"),
+        ("IDESK_ONLINE_QUERY_POLICY", "registered"),
+    ]);
+    wait_policy(port, "allow=2").await;
+
+    // Prime both source IPs. Loopback on the NAT listener is reserved for admin commands.
+    let host = local_ip_address::local_ip().unwrap();
+    assert!(!host.is_loopback());
+    let target_ticket = issue(ID, UUID, 1, 3600);
+    let mut target = ws_via_proxy(port, &host.to_string()).await;
+    ws_send(&mut target, register(ID, UUID, &target_ticket)).await;
+    let res = ws_reply(&mut target, 3000).await.unwrap();
+    assert_eq!(res.register_pk_response().result.enum_value(), Ok(OK));
+
+    let ticket = issue(VIEWER, "viewer-uuid", 1, 3600);
+    let mut bound = connect(port).await;
+    send(&mut bound, register(VIEWER, "viewer-uuid", &ticket)).await;
+    let res = reply(&mut bound, 3000).await.unwrap();
+    assert_eq!(res.register_pk_response().result.enum_value(), Ok(OK));
+    send(&mut bound, online_request(VIEWER, "")).await;
+    assert_eq!(reply(&mut bound, 3000).await.unwrap().online_response().states.to_vec(), [0x80]);
+
+    for (bearer, expected) in [
+        ("", 0), (ticket.as_str(), 0x80), (target_ticket.as_str(), 0), ("bad", 0),
+    ] {
+        assert_online_listeners(port, host, VIEWER, bearer, expected).await;
+    }
+
+    // Only the viewer is revoked. The target must still be observable with a valid ticket.
+    set_policy(&console, json!({
+        "mode":"open","register_auth_mode":"strict","allow":[ID],"incoming_only":[VIEWER],
+        "device_min_rev":{(VIEWER):2}
+    }));
+    wait_policy(port, "allow=1 incoming_only=1").await;
+    send(&mut bound, online_request(VIEWER, "")).await;
+    assert_eq!(reply(&mut bound, 3000).await.unwrap().online_response().states.to_vec(), [0]);
+    assert_online_listeners(port, host, VIEWER, &ticket, 0).await;
+    assert_eq!(online(port, &target_ticket).await, [0x80]);
+
+    // Outside strict mode the ordinary registered-IP policy still applies.
+    set_policy(&console, json!({
+        "mode":"open","register_auth_mode":"approved","allow":[ID, VIEWER],
+        "device_min_rev":{(VIEWER):2}
+    }));
+    wait_policy(port, "allow=2 incoming_only=0").await;
+    assert_online_listeners(port, host, VIEWER, "", 0x80).await;
+    assert_eq!(online(port, "").await, [0]);
 }
 
 #[tokio::test]

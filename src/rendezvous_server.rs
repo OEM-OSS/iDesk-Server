@@ -1375,7 +1375,7 @@ impl RendezvousServer {
         peer_ip: IpAddr,
         key: &mut ConnectionKey<'_>,
         transport: Transport,
-        bound: bool,
+        binding: Option<(&str, policy::device::Grant)>,
     ) -> TcpActivity {
         let ws = transport != Transport::Native;
         if let Some(payload) = msg_in.union {
@@ -1554,7 +1554,7 @@ impl RendezvousServer {
                     }
                     let mut response = RendezvousMessage::new();
                     response.set_online_response(OnlineResponse {
-                        states: self.online_states(peer_ip, bound, request).await.into(),
+                        states: self.online_states(peer_ip, binding, request).await.into(),
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, response).await;
@@ -2167,7 +2167,12 @@ impl RendezvousServer {
         peers.len() <= MAX_ONLINE_PEERS && peers.iter().all(|id| id.len() <= MAX_PEER_ID_LEN)
     }
 
-    async fn online_states(&self, ip: IpAddr, bound: bool, request: OnlineRequest) -> BytesMut {
+    async fn online_states(
+        &self,
+        ip: IpAddr,
+        binding: Option<(&str, policy::device::Grant)>,
+        request: OnlineRequest,
+    ) -> BytesMut {
         let peers = request.peers;
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         let proof = if request.device_ticket.is_empty() {
@@ -2178,11 +2183,16 @@ impl RendezvousServer {
             };
             Some(proof)
         };
-        // Charge the same IP and ID quotas before any database lookup.
-        if !self.online_queries.allow(ip, bound || proof.is_some(), peers.len()) {
+        // A recent registration at this IP never proves ownership in strict mode.
+        let eligible = || match binding {
+            Some((id, grant)) => grant.current(id),
+            None => proof.is_some() || !policy::device::requires_ticket(),
+        };
+        let authenticated = binding.is_some() || proof.is_some();
+        if !eligible() || !self.online_queries.allow(ip, authenticated, peers.len()) {
             return states;
         }
-        if let Some(proof) = proof {
+        if let Some(proof) = &proof {
             let uuid = match self.pm.get(&request.id).await {
                 Ok(Some(peer)) => Some(peer.read().await.uuid.clone()),
                 Ok(None) => None,
@@ -2204,6 +2214,10 @@ impl RendezvousServer {
             }
         }
 
+        // A policy refresh or expiry can race the asynchronous peer lookups.
+        if !eligible() || proof.as_ref().is_some_and(|p| !p.current(&request.id)) {
+            states.fill(0);
+        }
         states
     }
 
@@ -2217,7 +2231,7 @@ impl RendezvousServer {
         if !Self::valid_online_request(&request.peers) {
             return Ok(());
         }
-        let states = self.online_states(ip, false, request).await;
+        let states = self.online_states(ip, None, request).await;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_online_response(OnlineResponse {
             states: states.into(),
@@ -2826,8 +2840,10 @@ impl RendezvousServer {
                             continue;
                         }
                         let message = RendezvousMessage::parse_from_bytes(&bytes)?;
-                        if bound.as_deref().is_some_and(|id| !binding.current(id))
-                            && !matches!(message.union.as_ref(), Some(rendezvous_message::Union::RegisterPk(_)))
+                        // Online queries recheck the grant and return a zero bitmap on denial.
+                        if !matches!(message.union.as_ref(), Some(
+                            rendezvous_message::Union::RegisterPk(_) | rendezvous_message::Union::OnlineRequest(_)
+                        )) && bound.as_deref().is_some_and(|id| !binding.current(id))
                         {
                             break;
                         }
@@ -2863,7 +2879,8 @@ impl RendezvousServer {
                             if old != new { bail!("registered stream cannot change device ID"); }
                         }
                         let activity = self.handle_tcp(
-                            message, &mut sink, connection.addr, peer_ip, &mut connection_key, transport, bound.is_some(),
+                            message, &mut sink, connection.addr, peer_ip, &mut connection_key, transport,
+                            bound.as_deref().map(|id| (id, binding)),
                         ).await;
                         if let Some(ref id) = registering {
                             if let Some(peer) = self.pm.get_in_memory(id).await {
